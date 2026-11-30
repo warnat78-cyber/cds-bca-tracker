@@ -1,0 +1,1735 @@
+// Main App Controller: UI rendering, event handling, dialogs, PDF print report, aur PWA registration
+
+import {
+  DEFAULT_STATE,
+  PLACEHOLDER_SCRIPT_URL,
+  calculateStreaks,
+  createId,
+  exportBackupJson,
+  getLocalDateKey,
+  loadState,
+  parseBackupJson,
+  saveState,
+  saveSyncQueue,
+  shiftLocalDateKey,
+} from './storage.js';
+import {
+  buildFitnessLogPayload,
+  buildJournalLogPayload,
+  buildSessionLogPayload,
+  clearSyncError,
+  enqueueSyncItem,
+  getSyncStatusSummary,
+  isScriptUrlConfigured,
+  processSyncQueue,
+  restoreFromGoogleSheet,
+  runTwoWaySync,
+  testScriptConnection,
+} from './sync.js';
+import {
+  TimerEngine,
+  formatDurationHMS,
+  formatHoursMinutes,
+} from './timer.js';
+import {
+  renderCategoryDonutChart,
+  renderWeeklyBarChart,
+} from './charts.js';
+
+const VIEW_META = {
+  dashboard: { title: 'Mission Dashboard', docTitle: 'Dashboard' },
+  cds: { title: 'CDS (Indian Army)', docTitle: 'CDS Army Prep' },
+  bca: { title: 'BCA 3rd Sem & Coding', docTitle: 'BCA & Coding' },
+  journal: { title: 'Daily Journal & PDF Report', docTitle: 'Journal & PDF' },
+  settings: { title: 'Settings & Backup', docTitle: 'Settings' },
+};
+
+const RING_CIRCUMFERENCE = 2 * Math.PI * 50; // SVG r=50 ke liye
+
+let state = loadState();
+const timer = new TimerEngine();
+let activeView = 'dashboard';
+let deferredInstallPrompt = null;
+let lastChartDrawAt = 0;
+
+// Helper: XSS-safe DOM element builder (innerHTML bilkul use nahi karta)
+function el(tag, attrs = {}, ...children) {
+  const node = document.createElement(tag);
+  for (const [key, val] of Object.entries(attrs)) {
+    if (val == null || val === false) continue;
+    if (key === 'className') {
+      node.className = val;
+    } else if (key === 'textContent') {
+      node.textContent = val;
+    } else if (key.startsWith('dataset')) {
+      // ignore if misused
+    } else {
+      node.setAttribute(key, val === true ? '' : String(val));
+    }
+  }
+  for (const child of children) {
+    if (child == null || child === false) continue;
+    node.append(typeof child === 'string' ? document.createTextNode(child) : child);
+  }
+  return node;
+}
+
+function formatDateNice(dateKey, includeYear = false) {
+  if (!dateKey || !/^\d{4}-\d{2}-\d{2}$/.test(String(dateKey))) {
+    return String(dateKey || '');
+  }
+  const [y, m, d] = dateKey.split('-').map(Number);
+  const dt = new Date(y, m - 1, d, 12, 0, 0);
+  if (Number.isNaN(dt.getTime())) return String(dateKey);
+  return new Intl.DateTimeFormat('en-IN', {
+    weekday: 'short',
+    day: 'numeric',
+    month: 'short',
+    ...(includeYear ? { year: 'numeric' } : {}),
+  }).format(dt);
+}
+
+function formatPace(durationMs, distanceKm) {
+  if (!distanceKm || distanceKm <= 0 || durationMs <= 0) return '--:-- /km';
+  const totalSecPerKm = Math.round(durationMs / 1000 / distanceKm);
+  const mins = Math.floor(totalSecPerKm / 60);
+  const secs = totalSecPerKm % 60;
+  return `${mins}:${String(secs).padStart(2, '0')} /km`;
+}
+
+// Accessible Toast Notifications (popover="manual" + screen-reader live region)
+function showToast(message) {
+  const srLive = document.getElementById('sr-live');
+  if (srLive) {
+    srLive.textContent = message;
+  }
+
+  // Modal dialog khula ho toh toast suppress karte hain taaki focus/announcement clash na ho
+  if (document.querySelector('dialog[open]')) {
+    return;
+  }
+
+  const region = document.getElementById('toast-region');
+  if (!region) return;
+
+  // Purane toasts ko thoda upar shift karein taaki top-layer me overlap na ho
+  const existing = [...region.querySelectorAll('.toast-item')];
+  existing.forEach((oldToast, idx) => {
+    oldToast.style.setProperty('--toast-offset', `${(existing.length - idx) * 60}px`);
+  });
+
+  const supportsPopover = Object.hasOwn(HTMLElement.prototype, 'popover');
+  const toast = el('div', { className: 'toast-item' });
+  if (supportsPopover) {
+    toast.setAttribute('popover', 'manual');
+  }
+
+  const msgSpan = el('span', { textContent: message });
+  const closeBtn = el('button', {
+    type: 'button',
+    className: 'toast-close',
+    'aria-label': 'Dismiss notification',
+    textContent: '×',
+  });
+
+  const dismiss = () => {
+    const wasFocused = toast.contains(document.activeElement);
+    if (supportsPopover && toast.matches(':popover-open')) {
+      toast.hidePopover();
+    }
+    toast.remove();
+    if (wasFocused) {
+      document.getElementById('main-content')?.focus();
+    }
+  };
+
+  closeBtn.addEventListener('click', dismiss);
+  toast.append(msgSpan, closeBtn);
+  region.append(toast);
+
+  if (supportsPopover) {
+    try {
+      toast.showPopover();
+    } catch {
+      // Fallback agar top-layer call block ho
+    }
+  }
+
+  const scheduleHide = () => {
+    setTimeout(() => {
+      if (!toast.isConnected) return;
+      if (toast.contains(document.activeElement)) {
+        scheduleHide();
+        return;
+      }
+      dismiss();
+    }, 3400);
+  };
+  scheduleHide();
+}
+
+// Generic Native <dialog> Confirmation Prompt
+function askConfirmation({ title, message, confirmLabel = 'Confirm', isDanger = true }) {
+  return new Promise((resolve) => {
+    const dialog = document.getElementById('confirm-dialog');
+    const titleEl = document.getElementById('confirm-dialog-title');
+    const descEl = document.getElementById('confirm-dialog-desc');
+    const okBtn = document.getElementById('confirm-dialog-ok');
+
+    titleEl.textContent = title;
+    descEl.textContent = message;
+    okBtn.textContent = confirmLabel;
+    okBtn.className = isDanger ? 'btn btn-danger' : 'btn btn-primary';
+    dialog.returnValue = '';
+
+    const onClose = () => {
+      const confirmed = dialog.returnValue === 'confirm';
+      dialog.returnValue = '';
+      dialog.removeEventListener('close', onClose);
+      resolve(confirmed);
+    };
+    if (dialog.open) dialog.close();
+    if (dialog.open) dialog.close();
+    dialog.addEventListener('close', onClose);
+    dialog.showModal();
+  });
+}
+
+// Light-dismiss fallback agar browser closedby="any" support na kare
+function installDialogLightDismissFallback() {
+  if ('closedBy' in HTMLDialogElement.prototype) return;
+  const outside = (e, dialog) => {
+    const r = dialog.getBoundingClientRect();
+    return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+  };
+  for (const dialog of document.querySelectorAll('dialog[closedby="any"]')) {
+    let pressedOutside = false;
+    dialog.addEventListener('pointerdown', (e) => {
+      pressedOutside = outside(e, dialog);
+    });
+    dialog.addEventListener('pointerup', (e) => {
+      if (pressedOutside && outside(e, dialog)) dialog.close();
+    });
+  }
+}
+
+// Active Timer Switch Guard: Ek saath 2 timer chalne se rokta hai
+function promptSwitchTimer(nextConfig) {
+  return new Promise((resolve) => {
+    const snap = timer.getSnapshot();
+    if (!snap.active || snap.elapsedMs < 1000) {
+      timer.discard();
+      timer.start(nextConfig);
+      resolve(true);
+      return;
+    }
+
+    const dialog = document.getElementById('switch-timer-dialog');
+    const desc = document.getElementById('switch-dialog-desc');
+    desc.textContent = `"${snap.active.subCategory}" (${formatDurationHMS(snap.elapsedMs)}) abhi active hai. Kya aap isse save karke "${nextConfig.subCategory}" start karna chahte hain?`;
+    dialog.returnValue = '';
+
+    const onClose = () => {
+      const choice = dialog.returnValue;
+      dialog.returnValue = '';
+      dialog.removeEventListener('close', onClose);
+
+      if (choice === 'save') {
+        commitCurrentTimer();
+        timer.start(nextConfig);
+        resolve(true);
+      } else if (choice === 'discard') {
+        timer.discard();
+        timer.start(nextConfig);
+        showToast('Previous timer discarded.');
+        resolve(true);
+      } else {
+        resolve(false);
+      }
+    };
+
+    if (dialog.open) dialog.close();
+    dialog.addEventListener('close', onClose);
+    dialog.showModal();
+  });
+}
+
+// Running ya paused timer ko save karke localStorage me log karta hai
+function commitCurrentTimer(overrideNote = '', overrideDistanceKm = null) {
+  const extracted = timer.finishAndExtractSessions(overrideNote, overrideDistanceKm);
+  if (!extracted) return;
+
+  if (extracted.sessions.length === 0 && !extracted.runRecord) {
+    showToast('Session 1 second se kam tha, save nahi hua.');
+    return;
+  }
+
+  for (const s of extracted.sessions) {
+    state.sessions.unshift(s);
+  }
+  if (extracted.runRecord) {
+    state.runs.unshift(extracted.runRecord);
+  }
+
+  const res = saveState(state);
+  if (res.ok) {
+    state = res.state;
+    // Offline sync queue me exact payload push karein aur online hone par auto-sync trigger karein
+    if (extracted.runRecord) {
+      enqueueSyncItem(
+        buildFitnessLogPayload(
+          {
+            date: extracted.runRecord.date,
+            activity: 'Running',
+            value: `${extracted.runRecord.distanceKm} km`,
+            runTime: formatDurationHMS(extracted.runRecord.durationMs),
+            laps: extracted.runRecord.laps.map((l) => `#${l.lapNumber} ${formatDurationHMS(l.splitMs)}`),
+          },
+          state
+        )
+      );
+    } else {
+      for (const s of extracted.sessions) {
+        enqueueSyncItem(buildSessionLogPayload(s, state));
+      }
+    }
+    triggerAutoSync();
+
+    const msg = extracted.runRecord
+      ? `Run saved: ${extracted.runRecord.distanceKm} km in ${formatDurationHMS(extracted.runRecord.durationMs)}`
+      : `${extracted.snapshot.subCategory} saved (${formatHoursMinutes(extracted.totalMs)})`;
+    showToast(msg);
+  } else {
+    showToast('Storage error: Data save nahi ho saka.');
+  }
+  renderAll(true);
+}
+
+// Timer Start Request handler (same target resume vs switch dialog)
+async function handleStartTimerRequest(config) {
+  const snap = timer.getSnapshot();
+  if (!snap.active) {
+    timer.start(config);
+    showToast(`${config.subCategory} timer started!`);
+    renderAll(true);
+    return;
+  }
+
+  if (timer.isSameTarget(config.category, config.subCategory)) {
+    timer.updateMeta({ tag: config.tag, note: config.note, distanceKm: config.distanceKm });
+    if (!snap.active.isRunning) {
+      timer.resume();
+      showToast(`${config.subCategory} resumed.`);
+    }
+    return;
+  }
+
+  await promptSwitchTimer(config);
+  renderAll(true);
+}
+
+// Date-wise category totals nikalta hai (saved sessions + live active timer ke sath)
+function getDayBreakdown(dateKey, activeSnapshot) {
+  let cdsMs = 0;
+  let bcaMs = 0;
+  let physicalMs = 0;
+  let count = 0;
+
+  for (const s of state.sessions) {
+    if (s.date !== dateKey) continue;
+    count += 1;
+    if (s.category === 'cds') cdsMs += s.durationMs;
+    else if (s.category === 'bca') bcaMs += s.durationMs;
+    else if (s.category === 'physical') physicalMs += s.durationMs;
+  }
+
+  if (activeSnapshot?.active && activeSnapshot.elapsedByDate?.[dateKey]) {
+    const liveMs = activeSnapshot.elapsedByDate[dateKey];
+    if (activeSnapshot.active.category === 'cds') cdsMs += liveMs;
+    else if (activeSnapshot.active.category === 'bca') bcaMs += liveMs;
+    else if (activeSnapshot.active.category === 'physical') physicalMs += liveMs;
+  }
+
+  const totalMs = cdsMs + bcaMs + physicalMs;
+  return { cdsMs, bcaMs, physicalMs, totalMs, count };
+}
+
+function getTodaySubjectMs(category, subCategory, activeSnapshot) {
+  const todayKey = getLocalDateKey();
+  let ms = 0;
+  for (const s of state.sessions) {
+    if (s.date === todayKey && s.category === category && s.subCategory === subCategory) {
+      ms += s.durationMs;
+    }
+  }
+  if (
+    activeSnapshot?.active &&
+    activeSnapshot.active.category === category &&
+    activeSnapshot.active.subCategory === subCategory
+  ) {
+    ms += activeSnapshot.elapsedByDate?.[todayKey] || 0;
+  }
+  return ms;
+}
+
+// Har second call hone wala lightweight UI sync (clocks + live rings + KPIs)
+function updateLiveTimersAndStats(forceCharts = false) {
+  const snap = timer.getSnapshot();
+  const todayKey = getLocalDateKey();
+
+  // 1. Global Sticky Timer Strip
+  const bar = document.getElementById('global-timer-bar');
+  if (snap.active) {
+    bar.hidden = false;
+    const catBadge = document.getElementById('gt-cat-badge');
+    const catLabels = { cds: 'CDS', bca: 'BCA/Code', physical: 'Physical' };
+    catBadge.textContent = catLabels[snap.active.category] || 'Active';
+    catBadge.className = `cat-badge cat-${snap.active.category}`;
+
+    document.getElementById('gt-title').textContent = snap.active.subCategory;
+    document.getElementById('gt-tag').textContent =
+      snap.active.category === 'physical' && snap.active.subCategory === 'Running'
+        ? `${snap.active.distanceKm || 1.6} KM Run`
+        : snap.active.tag || snap.active.note || 'Active Session';
+
+    document.getElementById('gt-clock').textContent = formatDurationHMS(snap.elapsedMs);
+    const dot = document.getElementById('gt-status-dot');
+    dot.classList.toggle('is-paused', !snap.active.isRunning);
+    document.getElementById('gt-toggle-btn').textContent = snap.active.isRunning ? 'Pause' : 'Resume';
+  } else {
+    bar.hidden = true;
+  }
+
+  // 2. Subject Cards Clocks & Buttons
+  document.querySelectorAll('[data-clock-for]').forEach((clockEl) => {
+    const key = clockEl.getAttribute('data-clock-for');
+    const isMatch = snap.active && `${snap.active.category}:${snap.active.subCategory}` === key;
+    clockEl.textContent = isMatch ? formatDurationHMS(snap.elapsedMs) : '00:00:00';
+  });
+
+  document.querySelectorAll('.sub-card[data-category]').forEach((card) => {
+    const cat = card.getAttribute('data-category');
+    const sub = card.getAttribute('data-sub');
+    const isMatch = snap.active && snap.active.category === cat && snap.active.subCategory === sub;
+
+    const startBtn = card.querySelector('.js-timer-start');
+    const pauseBtn = card.querySelector('.js-timer-pause');
+    const saveBtn = card.querySelector('.js-timer-save');
+
+    if (isMatch) {
+      startBtn.hidden = snap.active.isRunning;
+      startBtn.textContent = 'Resume';
+      pauseBtn.hidden = !snap.active.isRunning;
+      saveBtn.hidden = false;
+    } else {
+      startBtn.hidden = false;
+      startBtn.textContent = 'Start';
+      pauseBtn.hidden = true;
+      saveBtn.hidden = true;
+    }
+  });
+
+  // 3. Running Stopwatch Buttons & Laps
+  const isRunActive = snap.active && snap.active.category === 'physical' && snap.active.subCategory === 'Running';
+  const runStartBtn = document.getElementById('run-start-btn');
+  const runPauseBtn = document.getElementById('run-pause-btn');
+  const runLapBtn = document.getElementById('run-lap-btn');
+  const runSaveBtn = document.getElementById('run-save-btn');
+  const lapsWrap = document.getElementById('run-laps-container');
+
+  if (isRunActive) {
+    runStartBtn.hidden = snap.active.isRunning;
+    runStartBtn.textContent = 'Resume Run';
+    runPauseBtn.hidden = !snap.active.isRunning;
+    runLapBtn.hidden = false;
+    runSaveBtn.hidden = false;
+    renderLapsTable(snap.active.laps || []);
+    lapsWrap.hidden = (snap.active.laps || []).length === 0;
+  } else {
+    runStartBtn.hidden = false;
+    runStartBtn.textContent = 'Start Run';
+    runPauseBtn.hidden = true;
+    runLapBtn.hidden = true;
+    runSaveBtn.hidden = true;
+    lapsWrap.hidden = true;
+  }
+
+  // 4. Today's KPIs, Rings & Header Streak
+  const today = getDayBreakdown(todayKey, snap);
+  const cdsTargetMs = state.settings.cdsTargetMin * 60_000;
+  const bcaTargetMs = state.settings.bcaTargetMin * 60_000;
+  const physTargetMs = state.settings.physicalTargetMin * 60_000;
+  const totalTargetMs = cdsTargetMs + bcaTargetMs + physTargetMs;
+
+  const overallPct = totalTargetMs > 0 ? Math.round((today.totalMs / totalTargetMs) * 100) : 0;
+  document.getElementById('dash-total-actual').textContent = formatHoursMinutes(today.totalMs);
+  document.getElementById('dash-total-target').textContent =
+    `Target: ${formatHoursMinutes(totalTargetMs)} (${overallPct}%)`;
+  document.getElementById('dash-overall-bar').style.width = `${Math.min(100, overallPct)}%`;
+
+  // Category share split (%)
+  const shareCds = today.totalMs > 0 ? Math.round((today.cdsMs / today.totalMs) * 100) : 0;
+  const shareBca = today.totalMs > 0 ? Math.round((today.bcaMs / today.totalMs) * 100) : 0;
+  const sharePhys = today.totalMs > 0 ? Math.max(0, 100 - shareCds - shareBca) : 0;
+
+  document.getElementById('dash-split-summary').textContent = `${shareCds}% / ${shareBca}% / ${sharePhys}%`;
+  document.getElementById('split-seg-cds').style.width = `${shareCds}%`;
+  document.getElementById('split-seg-bca').style.width = `${shareBca}%`;
+  document.getElementById('split-seg-phys').style.width = `${sharePhys}%`;
+
+  // Progress Rings
+  updateRing('ring-cds', 'ring-cds-pct', 'ring-cds-sub', today.cdsMs, cdsTargetMs);
+  updateRing('ring-bca', 'ring-bca-pct', 'ring-bca-sub', today.bcaMs, bcaTargetMs);
+  updateRing('ring-physical', 'ring-phys-pct', 'ring-phys-sub', today.physicalMs, physTargetMs);
+
+  // Streaks
+  const streaks = calculateStreaks(state, snap.elapsedByDate);
+  document.getElementById('header-streak-count').textContent = `${streaks.currentStreak}d`;
+  document.getElementById('dash-streak-current').textContent =
+    `${streaks.currentStreak} ${streaks.currentStreak === 1 ? 'Day' : 'Days'}`;
+  document.getElementById('dash-streak-meta').textContent =
+    `Best: ${streaks.bestStreak}d • ${streaks.todayDone ? 'Today completed ✓' : 'Log session today to keep streak'}`;
+
+  // Subject Today Badges
+  document.getElementById('cds-today-english').textContent = `${formatHoursMinutes(getTodaySubjectMs('cds', 'English', snap))} today`;
+  document.getElementById('cds-today-gk').textContent = `${formatHoursMinutes(getTodaySubjectMs('cds', 'General Knowledge', snap))} today`;
+  document.getElementById('cds-today-maths').textContent = `${formatHoursMinutes(getTodaySubjectMs('cds', 'Elementary Maths', snap))} today`;
+  document.getElementById('phys-today-running').textContent = `${formatHoursMinutes(getTodaySubjectMs('physical', 'Running', snap))} today`;
+
+  document.getElementById('bca-today-coding').textContent = `${formatHoursMinutes(getTodaySubjectMs('bca', 'Coding Practical', snap))} today`;
+  document.getElementById('bca-today-theory').textContent = `${formatHoursMinutes(getTodaySubjectMs('bca', 'BCA Theory', snap))} today`;
+  document.getElementById('bca-today-project').textContent = `${formatHoursMinutes(getTodaySubjectMs('bca', 'Project Work', snap))} today`;
+
+  // Canvas charts ko har 20s ya explicit data change par redraw karein
+  const now = Date.now();
+  if (activeView === 'dashboard' && (forceCharts || now - lastChartDrawAt > 20_000)) {
+    lastChartDrawAt = now;
+    renderDashboardCharts(snap, today, shareCds, shareBca, sharePhys);
+  }
+}
+
+function updateRing(circleId, pctId, subId, actualMs, targetMs) {
+  const pct = targetMs > 0 ? Math.round((actualMs / targetMs) * 100) : 0;
+  const clamped = Math.min(100, Math.max(0, pct));
+  const offset = RING_CIRCUMFERENCE * (1 - clamped / 100);
+
+  const circle = document.getElementById(circleId);
+  if (circle) {
+    circle.style.strokeDashoffset = String(offset);
+  }
+  document.getElementById(pctId).textContent = `${pct}%`;
+  document.getElementById(subId).textContent = `${formatHoursMinutes(actualMs)} / ${formatHoursMinutes(targetMs)}`;
+}
+
+function renderDashboardCharts(snap, todayStats, shareCds, shareBca, sharePhys) {
+  const todayKey = getLocalDateKey();
+  const daysData = [];
+  const tbody = document.getElementById('weekly-table-body');
+  const rows = [];
+
+  for (let offset = -6; offset <= 0; offset += 1) {
+    const dk = shiftLocalDateKey(todayKey, offset);
+    const stats = getDayBreakdown(dk, snap);
+    const [y, m, d] = dk.split('-').map(Number);
+    const dayObj = new Date(y, m - 1, d, 12, 0, 0);
+    const label = offset === 0
+      ? 'Today'
+      : new Intl.DateTimeFormat('en-IN', { weekday: 'short' }).format(dayObj);
+
+    const cdsHrs = stats.cdsMs / 3_600_000;
+    const bcaHrs = stats.bcaMs / 3_600_000;
+    const physicalHrs = stats.physicalMs / 3_600_000;
+
+    daysData.push({ dateKey: dk, label, cdsHrs, bcaHrs, physicalHrs, isToday: offset === 0 });
+
+    rows.push(
+      el('tr', {},
+        el('td', { textContent: formatDateNice(dk) }),
+        el('td', { textContent: formatHoursMinutes(stats.cdsMs) }),
+        el('td', { textContent: formatHoursMinutes(stats.bcaMs) }),
+        el('td', { textContent: formatHoursMinutes(stats.physicalMs) }),
+        el('td', { textContent: formatHoursMinutes(stats.totalMs) })
+      )
+    );
+  }
+
+  tbody.replaceChildren(...rows);
+
+  const totalTargetHrs =
+    (state.settings.cdsTargetMin + state.settings.bcaTargetMin + state.settings.physicalTargetMin) / 60;
+
+  renderWeeklyBarChart(document.getElementById('weekly-chart'), daysData, totalTargetHrs);
+  renderCategoryDonutChart(document.getElementById('donut-chart'), todayStats);
+
+  // Donut Legend
+  const legendItems = [
+    { label: 'CDS Study', colorClass: 'bg-cds', ms: todayStats.cdsMs, share: shareCds },
+    { label: 'BCA & Coding', colorClass: 'bg-bca', ms: todayStats.bcaMs, share: shareBca },
+    { label: 'Army Physical', colorClass: 'bg-phys', ms: todayStats.physicalMs, share: sharePhys },
+  ].map((item) =>
+    el('li', {},
+      el('span', {},
+        el('i', { className: `legend-dot ${item.colorClass}`, 'aria-hidden': 'true' }),
+        ` ${item.label}`
+      ),
+      el('strong', { textContent: `${formatHoursMinutes(item.ms)} (${item.share}%)` })
+    )
+  );
+  document.getElementById('donut-legend').replaceChildren(...legendItems);
+}
+
+function renderLapsTable(laps) {
+  const tbody = document.getElementById('run-laps-body');
+  const rows = laps.map((lap) =>
+    el('tr', {},
+      el('td', { textContent: `#${lap.lapNumber}` }),
+      el('td', { textContent: formatDurationHMS(lap.splitMs) }),
+      el('td', { textContent: formatDurationHMS(lap.totalMs) })
+    )
+  );
+  tbody.replaceChildren(...rows);
+}
+
+function renderSessionsList(listId, filterCategory = null, limit = 12) {
+  const listEl = document.getElementById(listId);
+  const filtered = filterCategory
+    ? state.sessions.filter((s) => s.category === filterCategory)
+    : state.sessions;
+
+  if (listId === 'recent-sessions-list') {
+    const todayKey = getLocalDateKey();
+    const todayCount = state.sessions.filter((s) => s.date === todayKey).length;
+    document.getElementById('today-sessions-count').textContent = `${todayCount} ${todayCount === 1 ? 'session' : 'sessions'} today`;
+  }
+
+  const items = filtered.slice(0, limit);
+  if (items.length === 0) {
+    listEl.replaceChildren(el('li', { className: 'empty-state', textContent: 'Abhi koi session log nahi hua hai. Timer start karein!' }));
+    return;
+  }
+
+  const catName = { cds: 'CDS', bca: 'BCA/Code', physical: 'Physical' };
+  const nodes = items.map((s) => {
+    const delBtn = el('button', {
+      type: 'button',
+      className: 'btn btn-sm btn-danger-ghost',
+      'aria-label': `Delete ${s.subCategory} session from ${s.date}`,
+      textContent: 'Delete',
+    });
+    delBtn.addEventListener('click', async () => {
+      const ok = await askConfirmation({
+        title: 'Delete Session?',
+        message: `${s.subCategory} (${formatHoursMinutes(s.durationMs)}) on ${formatDateNice(s.date)} delete karein?`,
+        confirmLabel: 'Delete',
+      });
+      if (!ok) return;
+      state.sessions = state.sessions.filter((item) => item.id !== s.id);
+      const res = saveState(state);
+      if (res.ok) state = res.state;
+      showToast('Session deleted.');
+      renderAll(true);
+    });
+
+    return el('li', { className: 'log-item' },
+      el('div', { className: 'log-main' },
+        el('div', { className: 'log-title-line' },
+          el('span', { className: `cat-badge cat-${s.category}`, textContent: catName[s.category] }),
+          el('strong', { textContent: s.subCategory }),
+          s.tag ? el('span', { className: 'badge-muted', textContent: s.tag }) : null
+        ),
+        el('span', { className: 'log-meta', textContent: `${formatDateNice(s.date)} • ${formatDurationHMS(s.durationMs)}` }),
+        s.note ? el('p', { className: 'log-note', textContent: s.note }) : null
+      ),
+      el('div', { className: 'log-actions' }, delBtn)
+    );
+  });
+
+  listEl.replaceChildren(...nodes);
+}
+
+function renderRunsList() {
+  const listEl = document.getElementById('recent-runs-list');
+  const items = state.runs.slice(0, 8);
+  if (items.length === 0) {
+    listEl.replaceChildren(el('li', { className: 'empty-state', textContent: 'Abhi koi run record nahi hai.' }));
+    return;
+  }
+
+  const nodes = items.map((run) => {
+    const delBtn = el('button', {
+      type: 'button',
+      className: 'btn btn-sm btn-danger-ghost',
+      'aria-label': `Delete ${run.distanceKm} km run from ${run.date}`,
+      textContent: 'Delete',
+    });
+    delBtn.addEventListener('click', async () => {
+      const ok = await askConfirmation({
+        title: 'Delete Run Record?',
+        message: `${run.distanceKm} km (${formatDurationHMS(run.durationMs)}) record delete karein?`,
+        confirmLabel: 'Delete',
+      });
+      if (!ok) return;
+      state.runs = state.runs.filter((r) => r.id !== run.id);
+      const res = saveState(state);
+      if (res.ok) state = res.state;
+      showToast('Run deleted.');
+      renderAll(true);
+    });
+
+    return el('li', { className: 'log-item' },
+      el('div', { className: 'log-main' },
+        el('div', { className: 'log-title-line' },
+          el('span', { className: 'badge-phys', textContent: `${run.distanceKm} KM` }),
+          el('strong', { textContent: formatDurationHMS(run.durationMs) }),
+          el('span', { className: 'badge-muted', textContent: formatPace(run.durationMs, run.distanceKm) })
+        ),
+        el('span', {
+          className: 'log-meta',
+          textContent: `${formatDateNice(run.date)} • ${run.laps?.length || 0} laps`,
+        })
+      ),
+      el('div', { className: 'log-actions' }, delBtn)
+    );
+  });
+
+  listEl.replaceChildren(...nodes);
+}
+
+function renderReps() {
+  const todayKey = getLocalDateKey();
+  const reps = state.repsByDate[todayKey] || { pushups: 0, pullups: 0, situps: 0 };
+
+  const updateRepRow = (type, value, target) => {
+    document.getElementById(`rep-${type}-val`).textContent = `${value} / ${target}`;
+    const pct = target > 0 ? Math.min(100, Math.round((value / target) * 100)) : 0;
+    document.getElementById(`rep-${type}-bar`).style.width = `${pct}%`;
+  };
+
+  updateRepRow('pushups', reps.pushups, state.settings.pushupTarget);
+  updateRepRow('pullups', reps.pullups, state.settings.pullupTarget);
+  updateRepRow('situps', reps.situps, state.settings.situpTarget);
+}
+
+function renderSsbNotes() {
+  const listEl = document.getElementById('ssb-notes-list');
+  const items = state.ssbNotes.slice(0, 10);
+  if (items.length === 0) {
+    listEl.replaceChildren(el('li', { className: 'empty-state', textContent: 'Abhi koi SSB note save nahi hua hai.' }));
+    return;
+  }
+
+  const nodes = items.map((note) => {
+    const delBtn = el('button', {
+      type: 'button',
+      className: 'btn btn-sm btn-danger-ghost',
+      'aria-label': `Delete SSB note from ${note.date}`,
+      textContent: 'Delete',
+    });
+    delBtn.addEventListener('click', async () => {
+      const ok = await askConfirmation({
+        title: 'Delete SSB Note?',
+        message: 'Kya aap ye SSB note delete karna chahte hain?',
+        confirmLabel: 'Delete',
+      });
+      if (!ok) return;
+      state.ssbNotes = state.ssbNotes.filter((n) => n.id !== note.id);
+      const res = saveState(state);
+      if (res.ok) state = res.state;
+      showToast('SSB note deleted.');
+      renderSsbNotes();
+    });
+
+    return el('li', { className: 'log-item' },
+      el('div', { className: 'log-main' },
+        el('div', { className: 'log-title-line' },
+          el('span', { className: 'badge-cds', textContent: note.tag }),
+          el('span', { className: 'log-meta', textContent: formatDateNice(note.date) })
+        ),
+        el('p', { className: 'log-note', textContent: note.text })
+      ),
+      el('div', { className: 'log-actions' }, delBtn)
+    );
+  });
+
+  listEl.replaceChildren(...nodes);
+}
+
+function renderBcaSubjects() {
+  const select = document.getElementById('bca-subject-select');
+  const currentVal = select.value;
+  const options = state.bcaSubjects.map((sub) => el('option', { value: sub, textContent: sub }));
+  select.replaceChildren(...options);
+  if (state.bcaSubjects.includes(currentVal)) {
+    select.value = currentVal;
+  }
+
+  const listEl = document.getElementById('bca-subjects-list');
+  const items = state.bcaSubjects.map((sub) => {
+    const delBtn = el('button', {
+      type: 'button',
+      className: 'chip-del-btn',
+      'aria-label': `Remove subject ${sub}`,
+      textContent: '×',
+    });
+    delBtn.addEventListener('click', () => {
+      if (state.bcaSubjects.length <= 1) {
+        showToast('Kam se kam 1 subject hona zaroori hai.');
+        return;
+      }
+      state.bcaSubjects = state.bcaSubjects.filter((s) => s !== sub);
+      const res = saveState(state);
+      if (res.ok) state = res.state;
+      renderBcaSubjects();
+      showToast(`${sub} removed.`);
+    });
+
+    return el('li', { className: 'chip-manage-item' },
+      el('span', { textContent: sub }),
+      delBtn
+    );
+  });
+  listEl.replaceChildren(...items);
+}
+
+function loadJournalFormForDate(dateKey) {
+  const entry = state.journalByDate[dateKey] || {
+    topics: '',
+    codingProgress: '',
+    summary: '',
+    tomorrowGoal: '',
+  };
+  document.getElementById('journal-topics').value = entry.topics || '';
+  document.getElementById('journal-coding').value = entry.codingProgress || '';
+  document.getElementById('journal-summary').value = entry.summary || '';
+  document.getElementById('journal-tomorrow').value = entry.tomorrowGoal || '';
+  document.getElementById('journal-save-status').textContent =
+    state.journalByDate[dateKey] ? 'Saved ✓' : 'New Entry';
+}
+
+function renderJournalHistory() {
+  const listEl = document.getElementById('journal-history-list');
+  const entries = Object.entries(state.journalByDate)
+    .sort(([a], [b]) => b.localeCompare(a))
+    .slice(0, 12);
+
+  if (entries.length === 0) {
+    listEl.replaceChildren(el('li', { className: 'empty-state', textContent: 'Abhi koi daily journal save nahi hua hai.' }));
+    return;
+  }
+
+  const nodes = entries.map(([dateKey, entry]) => {
+    const openBtn = el('button', {
+      type: 'button',
+      className: 'btn btn-sm btn-secondary',
+      textContent: 'Edit',
+    });
+    openBtn.addEventListener('click', () => {
+      document.getElementById('journal-date-input').value = dateKey;
+      loadJournalFormForDate(dateKey);
+      document.getElementById('journal-summary').focus();
+    });
+
+    const delBtn = el('button', {
+      type: 'button',
+      className: 'btn btn-sm btn-danger-ghost',
+      'aria-label': `Delete diary entry for ${dateKey}`,
+      textContent: 'Delete',
+    });
+    delBtn.addEventListener('click', async () => {
+      const ok = await askConfirmation({
+        title: 'Delete Diary Entry?',
+        message: `${formatDateNice(dateKey, true)} ka journal entry delete karein?`,
+        confirmLabel: 'Delete',
+      });
+      if (!ok) return;
+      delete state.journalByDate[dateKey];
+      const res = saveState(state);
+      if (res.ok) state = res.state;
+      if (document.getElementById('journal-date-input').value === dateKey) {
+        loadJournalFormForDate(dateKey);
+      }
+      renderJournalHistory();
+      showToast('Diary entry deleted.');
+    });
+
+    const previewText = entry.summary || entry.topics || entry.codingProgress || 'Saved entry';
+    return el('li', { className: 'log-item' },
+      el('div', { className: 'log-main' },
+        el('strong', { textContent: formatDateNice(dateKey, true) }),
+        el('p', { className: 'log-note', textContent: previewText.slice(0, 120) })
+      ),
+      el('div', { className: 'log-actions' }, openBtn, delBtn)
+    );
+  });
+
+  listEl.replaceChildren(...nodes);
+}
+
+function renderSettingsForm() {
+  document.getElementById('set-cds-hrs').value = (state.settings.cdsTargetMin / 60).toFixed(1);
+  document.getElementById('set-bca-hrs').value = (state.settings.bcaTargetMin / 60).toFixed(1);
+  document.getElementById('set-phys-hrs').value = (state.settings.physicalTargetMin / 60).toFixed(2).replace(/\.00$/, '');
+  document.getElementById('set-streak-rule').value = state.settings.streakRule;
+  document.getElementById('set-streak-min').value = state.settings.streakMinMinutes;
+  document.getElementById('streak-min-wrap').hidden = state.settings.streakRule !== 'min_minutes';
+
+  document.getElementById('set-pushup-target').value = state.settings.pushupTarget;
+  document.getElementById('set-pullup-target').value = state.settings.pullupTarget;
+  document.getElementById('set-situp-target').value = state.settings.situpTarget;
+  document.getElementById('set-script-url').value = state.settings.scriptUrl || PLACEHOLDER_SCRIPT_URL;
+}
+
+// 1-Click Offline PDF Report Generator (@media print + window.print)
+function generateAndPrintReport(startDateKey, endDateKey) {
+  const container = document.getElementById('print-report');
+  const inRange = (d) => d >= startDateKey && d <= endDateKey;
+
+  const sessions = state.sessions.filter((s) => inRange(s.date));
+  const runs = state.runs.filter((r) => inRange(r.date));
+  const ssbNotes = state.ssbNotes.filter((n) => inRange(n.date));
+  const journals = Object.entries(state.journalByDate)
+    .filter(([d]) => inRange(d))
+    .sort(([a], [b]) => b.localeCompare(a));
+
+  let cdsMs = 0;
+  let bcaMs = 0;
+  let physMs = 0;
+  const bySub = new Map();
+
+  for (const s of sessions) {
+    if (s.category === 'cds') cdsMs += s.durationMs;
+    else if (s.category === 'bca') bcaMs += s.durationMs;
+    else if (s.category === 'physical') physMs += s.durationMs;
+
+    const key = `${s.category.toUpperCase()} — ${s.subCategory}`;
+    bySub.set(key, (bySub.get(key) || 0) + s.durationMs);
+  }
+  const totalMs = cdsMs + bcaMs + physMs;
+
+  let totalPushups = 0;
+  let totalPullups = 0;
+  let totalSitups = 0;
+  for (const [d, reps] of Object.entries(state.repsByDate)) {
+    if (!inRange(d)) continue;
+    totalPushups += reps.pushups || 0;
+    totalPullups += reps.pullups || 0;
+    totalSitups += reps.situps || 0;
+  }
+
+  const streaks = calculateStreaks(state, timer.getSnapshot().elapsedByDate);
+
+  const header = el('div', { className: 'print-header' },
+    el('div', {},
+      el('h1', { textContent: 'CDS & BCA Command Center — Tactical Report' }),
+      el('p', { textContent: `Period: ${formatDateNice(startDateKey, true)} to ${formatDateNice(endDateKey, true)}` })
+    ),
+    el('div', { className: 'print-meta' },
+      el('div', { textContent: `Generated: ${new Date().toLocaleString('en-IN')}` }),
+      el('div', { textContent: `Streak: ${streaks.currentStreak} days (Best: ${streaks.bestStreak} days)` })
+    )
+  );
+
+  const kpiSection = el('div', { className: 'print-section' },
+    el('h2', { textContent: '1. Executive Summary' }),
+    el('div', { className: 'print-kpi-row' },
+      el('div', { className: 'print-kpi-box' },
+        el('strong', { textContent: formatHoursMinutes(totalMs) }),
+        el('span', { textContent: `Total Logged (${sessions.length} sessions)` })
+      ),
+      el('div', { className: 'print-kpi-box' },
+        el('strong', { textContent: formatHoursMinutes(cdsMs) }),
+        el('span', { textContent: `CDS Study (${totalMs ? Math.round((cdsMs / totalMs) * 100) : 0}%)` })
+      ),
+      el('div', { className: 'print-kpi-box' },
+        el('strong', { textContent: formatHoursMinutes(bcaMs) }),
+        el('span', { textContent: `BCA & Coding (${totalMs ? Math.round((bcaMs / totalMs) * 100) : 0}%)` })
+      ),
+      el('div', { className: 'print-kpi-box' },
+        el('strong', { textContent: formatHoursMinutes(physMs) }),
+        el('span', { textContent: `Army Physical (${totalMs ? Math.round((physMs / totalMs) * 100) : 0}%)` })
+      )
+    )
+  );
+
+  const subRows = [...bySub.entries()].sort((a, b) => b[1] - a[1]).map(([label, ms]) => {
+    const hrsDec = Number((ms / 3_600_000).toFixed(2));
+    return el('tr', {},
+      el('td', { textContent: label }),
+      el('td', { textContent: `${formatHoursMinutes(ms)} (${hrsDec}h)` }),
+      el('td', { textContent: `${totalMs ? Math.round((ms / totalMs) * 100) : 0}%` })
+    );
+  });
+  if (subRows.length === 0) {
+    subRows.push(el('tr', {}, el('td', { colspan: '3', textContent: 'No timed sessions logged in this range.' })));
+  }
+
+  const subSection = el('div', { className: 'print-section' },
+    el('h2', { textContent: '2. Subject & Coding Time Breakdown' }),
+    el('table', { className: 'print-table' },
+      el('thead', {}, el('tr', {},
+        el('th', { textContent: 'Module / Subject' }),
+        el('th', { textContent: 'Duration' }),
+        el('th', { textContent: 'Share %' })
+      )),
+      el('tbody', {}, ...subRows)
+    )
+  );
+
+  const runRows = runs.map((r) =>
+    el('tr', {},
+      el('td', { textContent: formatDateNice(r.date, true) }),
+      el('td', { textContent: `${r.distanceKm} km` }),
+      el('td', { textContent: formatDurationHMS(r.durationMs) }),
+      el('td', { textContent: formatPace(r.durationMs, r.distanceKm) }),
+      el('td', { textContent: `${r.laps?.length || 0}` })
+    )
+  );
+  if (runRows.length === 0) {
+    runRows.push(el('tr', {}, el('td', { colspan: '5', textContent: 'No runs recorded in this period.' })));
+  }
+
+  const physSection = el('div', { className: 'print-section' },
+    el('h2', { textContent: '3. Army Physical Fitness (Runs & Reps)' }),
+    el('p', { textContent: `Total Reps — Pushups: ${totalPushups} | Pull-ups/Chin-ups: ${totalPullups} | Situps: ${totalSitups}` }),
+    el('table', { className: 'print-table' },
+      el('thead', {}, el('tr', {},
+        el('th', { textContent: 'Date' }),
+        el('th', { textContent: 'Distance' }),
+        el('th', { textContent: 'Time' }),
+        el('th', { textContent: 'Pace' }),
+        el('th', { textContent: 'Laps' })
+      )),
+      el('tbody', {}, ...runRows)
+    )
+  );
+
+  const ssbNodes = ssbNotes.length > 0
+    ? ssbNotes.map((n) => el('div', { className: 'print-entry' },
+        el('strong', { textContent: `[${n.tag}] ${formatDateNice(n.date, true)}: ` }),
+        el('span', { textContent: n.text })
+      ))
+    : [el('p', { textContent: 'No SSB prep notes in this range.' })];
+
+  const ssbSection = el('div', { className: 'print-section' },
+    el('h2', { textContent: '4. SSB & Current Affairs Notes' }),
+    ...ssbNodes
+  );
+
+  const journalNodes = journals.length > 0
+    ? journals.map(([dk, j]) => el('div', { className: 'print-entry' },
+        el('strong', { textContent: formatDateNice(dk, true) }),
+        j.topics ? el('div', { textContent: `Topics: ${j.topics}` }) : null,
+        j.codingProgress ? el('div', { textContent: `Coding: ${j.codingProgress}` }) : null,
+        j.summary ? el('div', { textContent: `Summary: ${j.summary}` }) : null,
+        j.tomorrowGoal ? el('div', { textContent: `Next Target: ${j.tomorrowGoal}` }) : null
+      ))
+    : [el('p', { textContent: 'No daily journal entries in this range.' })];
+
+  const journalSection = el('div', { className: 'print-section' },
+    el('h2', { textContent: '5. Daily Mission Diary' }),
+    ...journalNodes
+  );
+
+  container.replaceChildren(header, kpiSection, subSection, physSection, ssbSection, journalSection);
+  window.print();
+}
+
+function switchView(viewName) {
+  if (!VIEW_META[viewName]) return;
+  activeView = viewName;
+
+  document.querySelectorAll('.nav-btn').forEach((btn) => {
+    const isTarget = btn.getAttribute('data-view') === viewName;
+    if (isTarget) btn.setAttribute('aria-current', 'page');
+    else btn.removeAttribute('aria-current');
+  });
+
+  document.querySelectorAll('.view-panel').forEach((panel) => {
+    panel.hidden = panel.id !== `view-${viewName}`;
+  });
+
+  document.getElementById('view-heading').textContent = VIEW_META[viewName].title;
+  document.title = `${VIEW_META[viewName].docTitle} | CDS & BCA Command Center`;
+
+  renderAll(true);
+  window.scrollTo({ top: 0, behavior: 'auto' });
+}
+
+function renderAll(forceCharts = false) {
+  document.getElementById('view-date-sub').textContent = formatDateNice(getLocalDateKey(), true);
+  updateLiveTimersAndStats(forceCharts);
+  updateSyncStatusUI();
+  renderSessionsList('recent-sessions-list', null, 12);
+  renderSessionsList('bca-sessions-list', 'bca', 10);
+  renderRunsList();
+  renderReps();
+  renderSsbNotes();
+  renderBcaSubjects();
+  renderJournalHistory();
+}
+
+function updateSyncStatusUI() {
+  const status = getSyncStatusSummary(state.settings.scriptUrl);
+  const pill = document.getElementById('sync-status-pill');
+  const label = document.getElementById('sync-status-label');
+  if (pill && label) {
+    pill.classList.remove('is-offline', 'is-pending', 'is-setup', 'is-syncing', 'is-error');
+    if (status.code === 'offline') pill.classList.add('is-offline');
+    else if (status.code === 'pending') pill.classList.add('is-pending');
+    else if (status.code === 'setup') pill.classList.add('is-setup');
+    else if (status.code === 'syncing') pill.classList.add('is-syncing');
+    else if (status.code === 'error') pill.classList.add('is-error');
+    label.textContent = status.label;
+  }
+
+  const settingsBadge = document.getElementById('settings-sync-badge');
+  const queueInfo = document.getElementById('sync-queue-info');
+  if (settingsBadge) settingsBadge.textContent = status.label;
+  if (queueInfo) {
+    queueInfo.textContent = status.error
+      ? `Pending sync queue: ${status.pendingCount} (Last error: ${status.error})`
+      : `Pending sync queue: ${status.pendingCount} ${status.pendingCount === 1 ? 'item' : 'items'}`;
+  }
+}
+
+async function triggerAutoSync(showFeedback = false) {
+  updateSyncStatusUI();
+  const result = await processSyncQueue(state.settings.scriptUrl, updateSyncStatusUI);
+  updateSyncStatusUI();
+  if (showFeedback) {
+    if (result.skipped) {
+      showToast(result.reason);
+    } else if (result.ok) {
+      showToast(result.syncedCount > 0 ? `${result.syncedCount} pending logs Google Sheet me sync ho gaye!` : 'Sabhi logs pehle se synced hain.');
+    } else {
+      showToast(`Sync partial: ${result.syncedCount} synced, ${result.remaining} pending (${result.error}).`);
+    }
+  }
+}
+
+// Startup aur internet reconnect par automatic 2-way background sync chalata hai
+async function performTwoWayBackgroundSync(showFeedback = false) {
+  updateSyncStatusUI();
+  if (!navigator.onLine || !isScriptUrlConfigured(state.settings.scriptUrl)) {
+    return;
+  }
+
+  // Pehle pending syncQueue flush karega, phir empty hone par cloud se latest state pull karega
+  const result = await runTwoWaySync(state.settings.scriptUrl, updateSyncStatusUI);
+
+  if (result.ok && result.restored && result.state) {
+    const changed = JSON.stringify(result.state) !== JSON.stringify(state);
+    if (changed) {
+      const saved = saveState(result.state);
+      if (saved.ok) {
+        state = saved.state;
+      }
+
+      // Agar user settings URL edit nahi kar raha hai toh settings form bhi refresh karein
+      if (document.activeElement?.id !== 'set-script-url') {
+        renderSettingsForm();
+      }
+      // Agar user journal me abhi unsaved text type nahi kar raha hai toh diary reload karein
+      const diaryStatus = document.getElementById('journal-save-status')?.textContent;
+      if (diaryStatus !== 'Unsaved changes') {
+        const jDate = document.getElementById('journal-date-input')?.value || getLocalDateKey();
+        loadJournalFormForDate(jDate);
+      }
+
+      renderAll(true);
+    }
+  }
+
+  updateSyncStatusUI();
+
+  if (showFeedback && !result.skipped) {
+    if (result.ok) {
+      if (result.syncedCount > 0 || result.restored) {
+        showToast('2-Way Cloud Sync complete ✓');
+      } else {
+        showToast('Synced ✓ — Sabhi data up-to-date hai.');
+      }
+    } else if (result.error) {
+      showToast(`Sync error: ${result.error}`);
+    }
+  }
+}
+
+// Date ke hisaab se Journal summary aur SSB notes combine karke sync queue me daalta hai
+function queueJournalAndSsbSync(dateKey) {
+  const j = state.journalByDate[dateKey];
+  const summaryParts = j
+    ? [
+        j.topics ? `Topics: ${j.topics}` : '',
+        j.codingProgress ? `Coding: ${j.codingProgress}` : '',
+        j.summary || '',
+        j.tomorrowGoal ? `Next Goal: ${j.tomorrowGoal}` : '',
+      ].filter(Boolean)
+    : [];
+  const ssbForDate = state.ssbNotes
+    .filter((n) => n.date === dateKey)
+    .map((n) => `[${n.tag}] ${n.text}`)
+    .join(' | ');
+
+  enqueueSyncItem(
+    buildJournalLogPayload(
+      {
+        date: dateKey,
+        summary: summaryParts.join(' | '),
+        ssbNotes: ssbForDate,
+      },
+      state
+    )
+  );
+  triggerAutoSync();
+}
+
+function registerServiceWorker() {
+  const statusText = document.getElementById('sw-status-text');
+  if (!('serviceWorker' in navigator)) {
+    statusText.textContent = 'Service Worker is browser me supported nahi hai.';
+    return;
+  }
+  navigator.serviceWorker
+    .register('./sw.js')
+    .then((reg) => {
+      statusText.textContent = reg.active
+        ? 'Offline Ready ✓ — Sabhi files locally cached hain (bina internet bhi chalega).'
+        : 'Offline cache initialize ho raha hai...';
+    })
+    .catch((err) => {
+      statusText.textContent = `Offline cache warning: ${err.message}`;
+    });
+}
+
+function setupEventListeners() {
+  installDialogLightDismissFallback();
+
+  // Navigation buttons
+  document.querySelectorAll('.nav-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      switchView(btn.getAttribute('data-view'));
+    });
+  });
+
+  // Quick PDF button in header
+  document.getElementById('quick-pdf-btn').addEventListener('click', () => {
+    const end = getLocalDateKey();
+    const start = shiftLocalDateKey(end, -6);
+    generateAndPrintReport(start, end);
+  });
+
+  // Global Sticky Timer Controls
+  document.getElementById('gt-toggle-btn').addEventListener('click', () => {
+    const snap = timer.getSnapshot();
+    if (!snap.active) return;
+    if (snap.active.isRunning) timer.pause();
+    else timer.resume();
+  });
+
+  document.getElementById('gt-save-btn').addEventListener('click', () => {
+    commitCurrentTimer();
+  });
+
+  document.getElementById('gt-discard-btn').addEventListener('click', async () => {
+    const snap = timer.getSnapshot();
+    if (!snap.active) return;
+    if (snap.elapsedMs >= 5000) {
+      const ok = await askConfirmation({
+        title: 'Discard Active Timer?',
+        message: `${snap.active.subCategory} (${formatDurationHMS(snap.elapsedMs)}) bina save kiye discard karein?`,
+        confirmLabel: 'Discard',
+      });
+      if (!ok) return;
+    }
+    timer.discard();
+    showToast('Active timer discarded.');
+    renderAll(true);
+  });
+
+  // Tag chip selection inside CDS & BCA cards
+  document.querySelectorAll('.tag-row').forEach((row) => {
+    row.addEventListener('click', (e) => {
+      const chip = e.target.closest('.tag-chip');
+      if (!chip) return;
+      row.querySelectorAll('.tag-chip').forEach((c) => c.classList.remove('is-selected'));
+      chip.classList.add('is-selected');
+
+      const card = row.closest('.sub-card');
+      if (card) {
+        const cat = card.getAttribute('data-category');
+        const sub = card.getAttribute('data-sub');
+        if (timer.isSameTarget(cat, sub)) {
+          timer.updateMeta({ tag: chip.getAttribute('data-tag') || '' });
+        }
+      }
+    });
+  });
+
+  // Subject Card Start / Pause / Save
+  document.querySelectorAll('.js-timer-start').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const card = btn.closest('.sub-card');
+      const category = btn.getAttribute('data-category');
+      const subCategory = btn.getAttribute('data-sub');
+
+      let tag = card.querySelector('.tag-chip.is-selected')?.getAttribute('data-tag') || '';
+      let note = '';
+
+      if (category === 'bca' && subCategory === 'Coding Practical') {
+        note = document.getElementById('coding-topic-input').value.trim();
+      } else if (category === 'bca' && subCategory === 'BCA Theory') {
+        tag = document.getElementById('bca-subject-select').value;
+      } else if (category === 'bca' && subCategory === 'Project Work') {
+        tag = document.getElementById('project-name-input').value.trim() || 'Project';
+      }
+
+      handleStartTimerRequest({ category, subCategory, tag, note });
+    });
+  });
+
+  document.querySelectorAll('.js-timer-pause').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      timer.pause();
+    });
+  });
+
+  document.querySelectorAll('.js-timer-save').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const subCategory = btn.getAttribute('data-sub');
+      let note = '';
+      if (subCategory === 'Coding Practical') {
+        note = document.getElementById('coding-topic-input').value.trim();
+        document.getElementById('coding-topic-input').value = '';
+      }
+      commitCurrentTimer(note);
+    });
+  });
+
+  // Running Stopwatch Controls
+  const distPicker = document.querySelector('.distance-picker');
+  const customDistWrap = document.getElementById('custom-dist-wrap');
+  const distInput = document.getElementById('run-distance-input');
+  const targetLabel = document.getElementById('run-target-label');
+
+  const getSelectedDistance = () => {
+    const val = Number(distInput.value);
+    return Number.isFinite(val) && val > 0 ? Math.min(200, Math.max(0.1, Number(val.toFixed(2)))) : 1.6;
+  };
+
+  distPicker.addEventListener('click', (e) => {
+    const chip = e.target.closest('.tag-chip');
+    if (!chip) return;
+    distPicker.querySelectorAll('.tag-chip').forEach((c) => c.classList.remove('is-selected'));
+    chip.classList.add('is-selected');
+    const dist = chip.getAttribute('data-dist');
+    if (dist === 'custom') {
+      customDistWrap.hidden = false;
+      distInput.focus();
+    } else {
+      customDistWrap.hidden = true;
+      distInput.value = dist;
+    }
+    const km = getSelectedDistance();
+    targetLabel.textContent = `Target: ${km} KM`;
+    if (timer.isSameTarget('physical', 'Running')) {
+      timer.updateMeta({ distanceKm: km });
+    }
+  });
+
+  distInput.addEventListener('input', () => {
+    const km = getSelectedDistance();
+    targetLabel.textContent = `Target: ${km} KM`;
+    if (timer.isSameTarget('physical', 'Running')) {
+      timer.updateMeta({ distanceKm: km });
+    }
+  });
+
+  document.getElementById('run-start-btn').addEventListener('click', () => {
+    handleStartTimerRequest({
+      category: 'physical',
+      subCategory: 'Running',
+      tag: `${getSelectedDistance()} KM`,
+      distanceKm: getSelectedDistance(),
+    });
+  });
+
+  document.getElementById('run-pause-btn').addEventListener('click', () => timer.pause());
+  document.getElementById('run-lap-btn').addEventListener('click', () => {
+    const lap = timer.recordLap();
+    if (lap) showToast(`Lap #${lap.lapNumber}: ${formatDurationHMS(lap.splitMs)}`);
+  });
+  document.getElementById('run-save-btn').addEventListener('click', () => {
+    commitCurrentTimer('', getSelectedDistance());
+  });
+
+  // Physical Reps Counter
+  document.querySelectorAll('.js-rep-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const type = btn.getAttribute('data-type');
+      const delta = Number(btn.getAttribute('data-delta'));
+      const todayKey = getLocalDateKey();
+      const curr = state.repsByDate[todayKey] || { pushups: 0, pullups: 0, situps: 0 };
+      curr[type] = Math.max(0, (curr[type] || 0) + delta);
+      state.repsByDate[todayKey] = curr;
+      const res = saveState(state);
+      if (res.ok) state = res.state;
+      renderReps();
+    });
+  });
+
+  document.getElementById('save-reps-btn').addEventListener('click', () => {
+    const todayKey = getLocalDateKey();
+    const reps = state.repsByDate[todayKey] || { pushups: 0, pullups: 0, situps: 0 };
+    const res = saveState(state);
+    if (res.ok) state = res.state;
+    enqueueSyncItem(
+      buildFitnessLogPayload(
+        {
+          date: todayKey,
+          activity: 'Physical Reps',
+          value: `Pushups: ${reps.pushups}, Pull-ups: ${reps.pullups}, Situps: ${reps.situps}`,
+          runTime: '-',
+          laps: [],
+        },
+        state
+      )
+    );
+    triggerAutoSync();
+    showToast(`Reps saved (${reps.pushups} pushups, ${reps.pullups} pull-ups, ${reps.situps} situps)`);
+  });
+
+  // SSB Notes Form
+  document.getElementById('ssb-note-form').addEventListener('submit', (e) => {
+    e.preventDefault();
+    const tag = document.getElementById('ssb-tag-select').value;
+    const textEl = document.getElementById('ssb-note-text');
+    const text = textEl.value.trim();
+    if (!text) return;
+
+    const todayKey = getLocalDateKey();
+    state.ssbNotes.unshift({
+      id: createId('ssb'),
+      date: todayKey,
+      tag,
+      text,
+      createdAt: Date.now(),
+    });
+    const res = saveState(state);
+    if (res.ok) state = res.state;
+    textEl.value = '';
+    renderSsbNotes();
+    queueJournalAndSsbSync(todayKey);
+    showToast('SSB note saved!');
+  });
+
+  // Manage BCA Subjects
+  document.getElementById('add-subject-form').addEventListener('submit', (e) => {
+    e.preventDefault();
+    const input = document.getElementById('new-subject-input');
+    const name = input.value.trim();
+    if (!name) return;
+    if (state.bcaSubjects.some((s) => s.toLowerCase() === name.toLowerCase())) {
+      showToast('Ye subject pehle se list me hai.');
+      return;
+    }
+    state.bcaSubjects.push(name);
+    const res = saveState(state);
+    if (res.ok) state = res.state;
+    input.value = '';
+    renderBcaSubjects();
+    document.getElementById('bca-subject-select').value = name;
+    showToast(`Added subject: ${name}`);
+  });
+
+  // Journal Date & Form
+  const jDateInput = document.getElementById('journal-date-input');
+  jDateInput.value = getLocalDateKey();
+  loadJournalFormForDate(jDateInput.value);
+
+  jDateInput.addEventListener('change', () => {
+    if (jDateInput.value) loadJournalFormForDate(jDateInput.value);
+  });
+
+  document.getElementById('journal-form').addEventListener('input', () => {
+    document.getElementById('journal-save-status').textContent = 'Unsaved changes';
+  });
+
+  document.getElementById('journal-form').addEventListener('submit', (e) => {
+    e.preventDefault();
+    const dateKey = jDateInput.value || getLocalDateKey();
+    state.journalByDate[dateKey] = {
+      topics: document.getElementById('journal-topics').value.trim(),
+      codingProgress: document.getElementById('journal-coding').value.trim(),
+      summary: document.getElementById('journal-summary').value.trim(),
+      tomorrowGoal: document.getElementById('journal-tomorrow').value.trim(),
+      updatedAt: Date.now(),
+    };
+    const res = saveState(state);
+    if (res.ok) state = res.state;
+    document.getElementById('journal-save-status').textContent = 'Saved ✓';
+    renderJournalHistory();
+    queueJournalAndSsbSync(dateKey);
+    showToast(`Diary saved for ${formatDateNice(dateKey)}`);
+  });
+
+  // PDF Report Form
+  const todayKey = getLocalDateKey();
+  document.getElementById('report-start-date').value = shiftLocalDateKey(todayKey, -6);
+  document.getElementById('report-end-date').value = todayKey;
+
+  document.querySelectorAll('input[name="reportRange"]').forEach((radio) => {
+    radio.addEventListener('change', () => {
+      document.getElementById('custom-report-dates').hidden = radio.value !== 'custom';
+    });
+  });
+
+  document.getElementById('pdf-report-form').addEventListener('submit', (e) => {
+    e.preventDefault();
+    const selected = document.querySelector('input[name="reportRange"]:checked')?.value || '7';
+    const end = getLocalDateKey();
+    let start = shiftLocalDateKey(end, -6);
+    let endFinal = end;
+
+    if (selected === '30') {
+      start = shiftLocalDateKey(end, -29);
+    } else if (selected === 'custom') {
+      start = document.getElementById('report-start-date').value || start;
+      endFinal = document.getElementById('report-end-date').value || end;
+      if (start > endFinal) [start, endFinal] = [endFinal, start];
+    }
+    generateAndPrintReport(start, endFinal);
+  });
+
+  // Settings Form
+  renderSettingsForm();
+  document.getElementById('set-streak-rule').addEventListener('change', (e) => {
+    document.getElementById('streak-min-wrap').hidden = e.target.value !== 'min_minutes';
+  });
+
+  document.getElementById('settings-form').addEventListener('submit', (e) => {
+    e.preventDefault();
+    state.settings.cdsTargetMin = Math.round(Number(document.getElementById('set-cds-hrs').value || 0) * 60);
+    state.settings.bcaTargetMin = Math.round(Number(document.getElementById('set-bca-hrs').value || 0) * 60);
+    state.settings.physicalTargetMin = Math.round(Number(document.getElementById('set-phys-hrs').value || 0) * 60);
+    state.settings.streakRule = document.getElementById('set-streak-rule').value;
+    state.settings.streakMinMinutes = Math.max(5, Number(document.getElementById('set-streak-min').value || 30));
+    state.settings.pushupTarget = Math.max(1, Number(document.getElementById('set-pushup-target').value || 50));
+    state.settings.pullupTarget = Math.max(1, Number(document.getElementById('set-pullup-target').value || 15));
+    state.settings.situpTarget = Math.max(1, Number(document.getElementById('set-situp-target').value || 50));
+
+    const res = saveState(state);
+    if (res.ok) state = res.state;
+    renderAll(true);
+    showToast('Settings updated!');
+  });
+
+  // Google Sheets Web App URL, Test Connection, Sync Now & Cloud Restore
+  document.getElementById('script-url-form').addEventListener('submit', (e) => {
+    e.preventDefault();
+    const urlVal = document.getElementById('set-script-url').value.trim();
+    state.settings.scriptUrl = urlVal || PLACEHOLDER_SCRIPT_URL;
+    clearSyncError();
+    const res = saveState(state);
+    if (res.ok) state = res.state;
+    renderSettingsForm();
+    updateSyncStatusUI();
+    showToast('Web App URL saved!');
+    if (navigator.onLine) {
+      triggerAutoSync(false);
+    }
+  });
+
+  const testBtn = document.getElementById('test-sync-btn');
+  testBtn.addEventListener('click', async () => {
+    const urlVal = document.getElementById('set-script-url').value.trim();
+    testBtn.disabled = true;
+    showToast('Testing Google Sheet connection...');
+    try {
+      const res = await testScriptConnection(urlVal);
+      showToast(res.ok ? res.message : res.error);
+    } finally {
+      testBtn.disabled = false;
+    }
+  });
+
+  const syncNowBtn = document.getElementById('sync-now-btn');
+  syncNowBtn.addEventListener('click', async () => {
+    syncNowBtn.disabled = true;
+    try {
+      await performTwoWayBackgroundSync(true);
+    } finally {
+      syncNowBtn.disabled = false;
+    }
+  });
+
+  const cloudRestoreBtn = document.getElementById('cloud-restore-btn');
+  cloudRestoreBtn.addEventListener('click', async () => {
+    const urlVal = document.getElementById('set-script-url').value.trim();
+    cloudRestoreBtn.disabled = true;
+    showToast('Fetching backup from Google Sheet...');
+    try {
+      const result = await restoreFromGoogleSheet(urlVal);
+      if (!result.ok) {
+        showToast(result.error);
+        return;
+      }
+      if (result.empty || !result.state) {
+        showToast('Google Sheet me abhi koi backup saved nahi hai.');
+        return;
+      }
+
+      const { sessions, runs, ssbNotes, journals } = result.summary;
+      const ok = await askConfirmation({
+        title: 'Restore from Google Sheet?',
+        message: `Cloud backup me ${sessions} sessions, ${runs} runs, ${ssbNotes} SSB notes aur ${journals} diary entries mile. Local device data replace karein?`,
+        confirmLabel: 'Restore Cloud Data',
+        isDanger: false,
+      });
+      if (!ok) return;
+
+      state = result.state;
+      const saved = saveState(state);
+      if (saved.ok) state = saved.state;
+      renderSettingsForm();
+      loadJournalFormForDate(document.getElementById('journal-date-input').value);
+      renderAll(true);
+      updateSyncStatusUI();
+      showToast('Google Sheet backup restored!');
+    } finally {
+      cloudRestoreBtn.disabled = false;
+    }
+  });
+
+  // Export Backup (JSON)
+  document.getElementById('export-backup-btn').addEventListener('click', () => {
+    const jsonStr = exportBackupJson(state);
+    const blob = new Blob([jsonStr], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `cds-bca-backup-${getLocalDateKey()}.json`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    showToast('Backup JSON downloaded!');
+  });
+
+  // Import Backup (JSON)
+  const importInput = document.getElementById('import-backup-input');
+  importInput.addEventListener('change', async () => {
+    const file = importInput.files?.[0];
+    importInput.value = '';
+    if (!file) return;
+
+    try {
+      const text = await file.text();
+      const parsed = parseBackupJson(text);
+      if (!parsed.ok) {
+        showToast(parsed.error);
+        return;
+      }
+      const { sessions, runs, ssbNotes, journals } = parsed.summary;
+      const ok = await askConfirmation({
+        title: 'Restore Backup?',
+        message: `Backup me ${sessions} sessions, ${runs} runs, ${ssbNotes} SSB notes aur ${journals} diary entries hain. Current data replace karein?`,
+        confirmLabel: 'Restore Backup',
+        isDanger: false,
+      });
+      if (!ok) return;
+
+      state = parsed.state;
+      const res = saveState(state);
+      if (res.ok) state = res.state;
+      renderSettingsForm();
+      loadJournalFormForDate(document.getElementById('journal-date-input').value);
+      renderAll(true);
+      showToast('Backup successfully restored!');
+    } catch (err) {
+      showToast(`Import failed: ${err.message}`);
+    }
+  });
+
+  // Reset All Data
+  document.getElementById('reset-all-btn').addEventListener('click', async () => {
+    const ok = await askConfirmation({
+      title: 'Reset Everything?',
+      message: 'Isse saara local data hamesha ke liye delete ho jayega. Pehle JSON backup export karna na bhoolein!',
+      confirmLabel: 'Yes, Reset All',
+    });
+    if (!ok) return;
+
+    timer.discard();
+    state = structuredClone(DEFAULT_STATE);
+    saveState(state);
+    saveSyncQueue([]);
+    renderSettingsForm();
+    loadJournalFormForDate(getLocalDateKey());
+    renderAll(true);
+    showToast('All local data cleared.');
+  });
+
+  // PWA Install Prompt
+  const installBtn = document.getElementById('install-pwa-btn');
+  window.addEventListener('beforeinstallprompt', (e) => {
+    e.preventDefault();
+    deferredInstallPrompt = e;
+    installBtn.hidden = false;
+  });
+
+  installBtn.addEventListener('click', async () => {
+    if (!deferredInstallPrompt) return;
+    deferredInstallPrompt.prompt();
+    const { outcome } = await deferredInstallPrompt.userChoice;
+    if (outcome === 'accepted') {
+      installBtn.hidden = true;
+      showToast('App installed on home screen!');
+    }
+    deferredInstallPrompt = null;
+  });
+
+  // Visibility / Resume / Resize listeners
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') {
+      timer.rolloverMidnightIfNeeded();
+      updateLiveTimersAndStats(true);
+    }
+  });
+
+  window.addEventListener('focus', () => {
+    timer.rolloverMidnightIfNeeded();
+    updateLiveTimersAndStats(false);
+  });
+
+  window.addEventListener('online', () => {
+    updateSyncStatusUI();
+    performTwoWayBackgroundSync(true);
+  });
+  window.addEventListener('offline', updateSyncStatusUI);
+
+  let resizeTimerId = null;
+  window.addEventListener('resize', () => {
+    clearTimeout(resizeTimerId);
+    resizeTimerId = setTimeout(() => {
+      if (activeView === 'dashboard') updateLiveTimersAndStats(true);
+    }, 150);
+  });
+}
+
+// App Boot: DOMContentLoaded par local UI render karke 2-way background sync chalata hai
+function initApp() {
+  timer.subscribe(() => {
+    updateLiveTimersAndStats(false);
+  });
+
+  updateSyncStatusUI();
+  registerServiceWorker();
+  setupEventListeners();
+  renderAll(true);
+  performTwoWayBackgroundSync(false);
+}
+
+if (document.readyState === 'loading') {
+  document.addEventListener('DOMContentLoaded', initApp);
+} else {
+  initApp();
+}
