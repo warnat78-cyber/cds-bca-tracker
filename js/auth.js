@@ -1,12 +1,38 @@
 // Auth module: 100% offline Username/Password lock, SHA-256 hashing aur 4-digit PIN recovery manage karta hai
 
-const SESSION_UNLOCK_KEY = 'cds_bca_session_unlocked_v1';
+import {
+  AUTH_PROFILE_KEY,
+  normalizeAuthProfile,
+  readAuthProfileFromStorage,
+  removeAuthProfileFromStorage,
+  writeAuthProfileToStorage,
+} from './storage.js';
+
+export { AUTH_PROFILE_KEY };
+
+const LEGACY_SESSION_UNLOCK_KEY = 'cds_bca_session_unlocked_v1';
 const PERSIST_UNLOCK_KEY = 'cds_bca_persist_unlocked_v1';
 const MANUAL_LOCK_KEY = 'cds_bca_manual_locked_v1';
 
+// In-memory unlock flag (page refresh ya app reopen par Auto-Lock ON ho toh hamesha Login screen dikhaye)
+let memorySessionUnlocked = false;
+
+function encodeUtf8Bytes(inputStr) {
+  const str = String(inputStr);
+  if (typeof TextEncoder !== 'undefined') {
+    return new TextEncoder().encode(str);
+  }
+  const utf8 = unescape(encodeURIComponent(str));
+  const out = new Uint8Array(utf8.length);
+  for (let i = 0; i < utf8.length; i += 1) {
+    out[i] = utf8.charCodeAt(i);
+  }
+  return out;
+}
+
 // Pure JS SHA-256 fallback (non-HTTPS local Wi-Fi URLs par jaha crypto.subtle undefined hota hai)
-function sha256PureJsHex(inputStr) {
-  const bytes = new TextEncoder().encode(String(inputStr));
+export function sha256PureJsHex(inputStr) {
+  const bytes = encodeUtf8Bytes(inputStr);
   const K = new Uint32Array([
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
     0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
@@ -78,17 +104,22 @@ function sha256PureJsHex(inputStr) {
   return Array.from(H, (word) => word.toString(16).padStart(8, '0')).join('');
 }
 
-// Password aur PIN ko SHA-256 me hash karta hai (Web Crypto API + JS fallback ke saath)
+// Password aur PIN ko SHA-256 me hash karta hai (Web Crypto API + synchronous Pure-JS fallback ke saath)
 export async function sha256Hex(text) {
   if (typeof crypto !== 'undefined' && crypto.subtle && typeof crypto.subtle.digest === 'function') {
     try {
-      const encoded = new TextEncoder().encode(String(text));
+      const encoded = encodeUtf8Bytes(text);
       const digest = await crypto.subtle.digest('SHA-256', encoded);
       return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('');
     } catch {
-      // Non-secure context fallback
+      // Non-HTTPS context fallback
     }
   }
+  return sha256PureJsHex(text);
+}
+
+// Synchronous SHA-256 hash helper (non-HTTPS environments me direct deterministic hashing ke liye)
+export function sha256SyncHex(text) {
   return sha256PureJsHex(text);
 }
 
@@ -104,6 +135,23 @@ export function generateSalt() {
 
 export async function hashSecret(secret, salt) {
   return sha256Hex(`${salt}:${String(secret)}`);
+}
+
+// Dedicated localStorage key me authProfile read/save/verify karta hai
+export function loadOfflineAuthProfile() {
+  return readAuthProfileFromStorage();
+}
+
+export function persistOfflineAuthProfile(profile) {
+  const res = writeAuthProfileToStorage(profile);
+  if (!res.ok) {
+    throw new Error(res.error || 'Offline profile localStorage me verify nahi ho saki.');
+  }
+  return res.profile;
+}
+
+export function clearOfflineAuthProfile() {
+  return removeAuthProfileFromStorage();
 }
 
 // Naya offline authProfile object banata hai (hashed password + hashed 4-digit PIN ke saath)
@@ -126,6 +174,7 @@ export async function createAuthProfile({ displayName, username, password, recov
   const passwordHash = await hashSecret(password, salt);
   const pinHash = await hashSecret(cleanPin, salt);
   const now = Date.now();
+  const autoLock = Boolean(autoLockOnOpen);
 
   return {
     displayName: cleanName,
@@ -133,10 +182,17 @@ export async function createAuthProfile({ displayName, username, password, recov
     salt,
     passwordHash,
     pinHash,
-    autoLockOnOpen: Boolean(autoLockOnOpen),
+    autoLock,
+    autoLockOnOpen: autoLock,
     createdAt: now,
     updatedAt: now,
   };
+}
+
+// Profile create karke turant dedicated localStorage key me save aur verify karta hai
+export async function createAndPersistAuthProfile(input) {
+  const profile = await createAuthProfile(input);
+  return persistOfflineAuthProfile(profile);
 }
 
 // Login ke waqt username aur hashed password verify karta hai
@@ -225,8 +281,9 @@ export async function updateSecurityProfile(authProfile, { displayName, username
 
 // Session unlock / lock state helpers (data delete kiye bina lock screen control karte hain)
 export function markSessionUnlocked(autoLockOnOpen = true) {
+  memorySessionUnlocked = true;
   try {
-    sessionStorage.setItem(SESSION_UNLOCK_KEY, '1');
+    sessionStorage.removeItem(LEGACY_SESSION_UNLOCK_KEY);
     localStorage.removeItem(MANUAL_LOCK_KEY);
     if (!autoLockOnOpen) {
       localStorage.setItem(PERSIST_UNLOCK_KEY, '1');
@@ -239,8 +296,9 @@ export function markSessionUnlocked(autoLockOnOpen = true) {
 }
 
 export function markSessionLocked() {
+  memorySessionUnlocked = false;
   try {
-    sessionStorage.removeItem(SESSION_UNLOCK_KEY);
+    sessionStorage.removeItem(LEGACY_SESSION_UNLOCK_KEY);
     localStorage.removeItem(PERSIST_UNLOCK_KEY);
     localStorage.setItem(MANUAL_LOCK_KEY, '1');
   } catch {
@@ -249,8 +307,9 @@ export function markSessionLocked() {
 }
 
 export function clearLockSessionFlags() {
+  memorySessionUnlocked = false;
   try {
-    sessionStorage.removeItem(SESSION_UNLOCK_KEY);
+    sessionStorage.removeItem(LEGACY_SESSION_UNLOCK_KEY);
     localStorage.removeItem(PERSIST_UNLOCK_KEY);
     localStorage.removeItem(MANUAL_LOCK_KEY);
   } catch {
@@ -259,15 +318,20 @@ export function clearLockSessionFlags() {
 }
 
 export function isAppLocked(authProfile) {
-  if (!authProfile) return true; // First-time setup screen dikhana zaroori hai
+  const profile = normalizeAuthProfile(authProfile) || loadOfflineAuthProfile();
+  if (!profile) return true; // First-time setup screen dikhana zaroori hai
+  const autoLockEnabled = profile.autoLockOnOpen !== false && profile.autoLock !== false;
   try {
     if (localStorage.getItem(MANUAL_LOCK_KEY) === '1') return true;
-    if (sessionStorage.getItem(SESSION_UNLOCK_KEY) === '1') return false;
-    if (authProfile.autoLockOnOpen === false && localStorage.getItem(PERSIST_UNLOCK_KEY) === '1') {
+    if (memorySessionUnlocked) return false;
+    if (!autoLockEnabled && localStorage.getItem(PERSIST_UNLOCK_KEY) === '1') {
+      return false;
+    }
+    if (!autoLockEnabled) {
       return false;
     }
   } catch {
-    return true;
+    return !memorySessionUnlocked;
   }
   return true;
 }

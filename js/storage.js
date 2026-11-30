@@ -1,6 +1,7 @@
 // Storage module: LocalStorage data manage karta hai bina kisi server ke, crash-safe JSON schema ke saath
 
 export const STORAGE_KEY = 'cds_bca_command_center_v1';
+export const AUTH_PROFILE_KEY = 'cds_bca_auth_profile';
 export const ACTIVE_TIMER_KEY = 'cds_bca_active_timer_v1';
 export const SYNC_QUEUE_KEY = 'cds_bca_sync_queue_v1';
 export const PLACEHOLDER_SCRIPT_URL = 'PASTE_YOUR_WEB_APP_URL_HERE';
@@ -105,26 +106,96 @@ function isValidDateKey(str) {
   return typeof str === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(str);
 }
 
+// Auth profile object ko clean validate aur normalize karta hai (autoLock aur autoLockOnOpen dono sync rakhta hai)
+export function normalizeAuthProfile(rawProfile) {
+  if (!rawProfile || typeof rawProfile !== 'object') return null;
+  const username = typeof rawProfile.username === 'string'
+    ? rawProfile.username.trim().slice(0, 40)
+    : String(rawProfile.username || '').trim().slice(0, 40);
+  const passwordHash = typeof rawProfile.passwordHash === 'string'
+    ? rawProfile.passwordHash.trim().slice(0, 128)
+    : '';
+  if (!username || !passwordHash) return null;
+
+  const autoLockFlag = rawProfile.autoLockOnOpen !== false && rawProfile.autoLock !== false;
+  const createdAt = Number.isFinite(Number(rawProfile.createdAt)) ? Number(rawProfile.createdAt) : Date.now();
+  const updatedAt = Number.isFinite(Number(rawProfile.updatedAt)) ? Number(rawProfile.updatedAt) : createdAt;
+
+  return {
+    displayName: typeof rawProfile.displayName === 'string'
+      ? rawProfile.displayName.trim().slice(0, 60) || 'Cadet'
+      : 'Cadet',
+    username,
+    salt: typeof rawProfile.salt === 'string' ? rawProfile.salt.slice(0, 80) : '',
+    passwordHash,
+    pinHash: typeof rawProfile.pinHash === 'string' ? rawProfile.pinHash.slice(0, 128) : '',
+    autoLock: autoLockFlag,
+    autoLockOnOpen: autoLockFlag,
+    createdAt,
+    updatedAt,
+  };
+}
+
+// Dedicated localStorage key se authProfile safely read karta hai
+export function readAuthProfileFromStorage() {
+  try {
+    const rawText = localStorage.getItem(AUTH_PROFILE_KEY);
+    if (!rawText) return null;
+    return normalizeAuthProfile(JSON.parse(rawText));
+  } catch (err) {
+    console.warn('Auth profile storage read failed:', err);
+    return null;
+  }
+}
+
+// Dedicated localStorage key me authProfile likh kar valid JSON save verify karta hai
+export function writeAuthProfileToStorage(profile) {
+  const clean = normalizeAuthProfile(profile);
+  if (!clean) {
+    return { ok: false, error: 'Invalid auth profile data.' };
+  }
+  try {
+    localStorage.setItem(AUTH_PROFILE_KEY, JSON.stringify(clean));
+    const verifiedRaw = localStorage.getItem(AUTH_PROFILE_KEY);
+    if (!verifiedRaw) {
+      return { ok: false, error: 'Profile localStorage me verify nahi ho saki.' };
+    }
+    const verifiedParsed = normalizeAuthProfile(JSON.parse(verifiedRaw));
+    if (!verifiedParsed || verifiedParsed.username !== clean.username || verifiedParsed.passwordHash !== clean.passwordHash) {
+      return { ok: false, error: 'Saved auth profile JSON verification fail hui.' };
+    }
+    return { ok: true, profile: verifiedParsed };
+  } catch (err) {
+    console.error('Auth profile storage write failed:', err);
+    return { ok: false, error: err.message || 'Auth storage write failed' };
+  }
+}
+
+export function removeAuthProfileFromStorage() {
+  try {
+    localStorage.removeItem(AUTH_PROFILE_KEY);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// Cloud ya partial state ke saath merge karte waqt local valid authProfile ko null/missing overwrite se bachata hai
+export function resolvePreferredAuthProfile(localAuth, incomingAuth) {
+  const localClean = normalizeAuthProfile(localAuth);
+  const incomingClean = normalizeAuthProfile(incomingAuth);
+  if (!incomingClean) return localClean;
+  if (!localClean) return incomingClean;
+  return (localClean.updatedAt || 0) > (incomingClean.updatedAt || 0) ? localClean : incomingClean;
+}
+
 // Corrupt ya purane data ko safely clean aur validate karta hai
 export function normalizeState(raw) {
   const base = structuredClone(DEFAULT_STATE);
   if (!raw || typeof raw !== 'object') return base;
 
   // Offline lock/auth profile ko safely validate karta hai (cloud sync aur backup me preserve hota hai)
-  if (raw.authProfile && typeof raw.authProfile === 'object' && raw.authProfile.username && raw.authProfile.passwordHash) {
-    base.authProfile = {
-      displayName: typeof raw.authProfile.displayName === 'string'
-        ? raw.authProfile.displayName.trim().slice(0, 60) || 'Cadet'
-        : 'Cadet',
-      username: String(raw.authProfile.username).trim().slice(0, 40),
-      salt: typeof raw.authProfile.salt === 'string' ? raw.authProfile.salt.slice(0, 80) : '',
-      passwordHash: String(raw.authProfile.passwordHash).slice(0, 128),
-      pinHash: typeof raw.authProfile.pinHash === 'string' ? raw.authProfile.pinHash.slice(0, 128) : '',
-      autoLockOnOpen: raw.authProfile.autoLockOnOpen !== false,
-      createdAt: Number.isFinite(Number(raw.authProfile.createdAt)) ? Number(raw.authProfile.createdAt) : Date.now(),
-      updatedAt: Number.isFinite(Number(raw.authProfile.updatedAt)) ? Number(raw.authProfile.updatedAt) : Date.now(),
-    };
-  }
+  base.authProfile = normalizeAuthProfile(raw.authProfile);
 
   if (raw.settings && typeof raw.settings === 'object') {
     base.settings.cdsTargetMin = clampInt(raw.settings.cdsTargetMin, 0, 1440, base.settings.cdsTargetMin);
@@ -223,21 +294,44 @@ export function normalizeState(raw) {
 }
 
 export function loadState() {
+  const dedicatedAuth = readAuthProfileFromStorage();
   try {
     const rawText = localStorage.getItem(STORAGE_KEY);
-    if (!rawText) return structuredClone(DEFAULT_STATE);
+    if (!rawText) {
+      const initial = structuredClone(DEFAULT_STATE);
+      if (dedicatedAuth) {
+        initial.authProfile = dedicatedAuth;
+      }
+      return initial;
+    }
     const parsed = JSON.parse(rawText);
-    return normalizeState(parsed);
+    const clean = normalizeState(parsed);
+    clean.authProfile = resolvePreferredAuthProfile(dedicatedAuth, clean.authProfile);
+    if (clean.authProfile && !dedicatedAuth) {
+      writeAuthProfileToStorage(clean.authProfile);
+    }
+    return clean;
   } catch (err) {
     console.warn('LocalStorage read failed, fallback state loaded:', err);
-    return structuredClone(DEFAULT_STATE);
+    const fallback = structuredClone(DEFAULT_STATE);
+    if (dedicatedAuth) {
+      fallback.authProfile = dedicatedAuth;
+    }
+    return fallback;
   }
 }
 
-export function saveState(state) {
+export function saveState(state, { allowClearAuth = false } = {}) {
   try {
     const clean = normalizeState(state);
+    if (!allowClearAuth) {
+      const dedicatedAuth = readAuthProfileFromStorage();
+      clean.authProfile = resolvePreferredAuthProfile(dedicatedAuth, clean.authProfile);
+    }
     localStorage.setItem(STORAGE_KEY, JSON.stringify(clean));
+    if (clean.authProfile) {
+      writeAuthProfileToStorage(clean.authProfile);
+    }
     return { ok: true, state: clean };
   } catch (err) {
     console.error('LocalStorage save failed:', err);

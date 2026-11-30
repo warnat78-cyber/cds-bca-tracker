@@ -3,14 +3,18 @@
 import {
   PLACEHOLDER_SCRIPT_URL,
   createId,
+  loadState,
   loadSyncQueue,
   normalizeState,
+  readAuthProfileFromStorage,
+  resolvePreferredAuthProfile,
   saveSyncQueue,
 } from './storage.js';
 
 let syncInProgress = false;
 let twoWayLock = false;
 let lastSyncError = null;
+let cloudAuthBackfillQueued = false;
 
 export function clearSyncError() {
   lastSyncError = null;
@@ -94,6 +98,20 @@ export function buildJournalLogPayload({ date, summary = '', ssbNotes = '' }, fu
       ssbNotes,
     },
     fullBackup: fullState,
+  };
+}
+
+// Auth profile create/update hone par Full_Backup_Snapshot ko turant cloud me push karne ke liye payload
+export function buildBackupSnapshotPayload(fullState, reason = 'AUTH_PROFILE_SYNC') {
+  const cleanState = normalizeState(fullState);
+  return {
+    type: 'BACKUP_SNAPSHOT',
+    data: {
+      reason,
+      updatedAt: Date.now(),
+      username: cleanState.authProfile?.username || '',
+    },
+    fullBackup: cleanState,
   };
 }
 
@@ -323,6 +341,15 @@ export async function restoreFromGoogleSheet(scriptUrl) {
     }
 
     const restoredState = normalizeState(rawCandidate);
+    const cloudHadAuthProfile = Boolean(restoredState.authProfile);
+
+    // Local device par valid authProfile ho aur cloud backup me missing/null ho toh local authProfile kabhi wipe na karein
+    const localAuth = readAuthProfileFromStorage() || loadState().authProfile;
+    const resolvedAuth = resolvePreferredAuthProfile(localAuth, restoredState.authProfile);
+    if (resolvedAuth) {
+      restoredState.authProfile = resolvedAuth;
+    }
+
     // User ka active scriptUrl preserve rakhein agar cloud backup me placeholder ho
     if (!isScriptUrlConfigured(restoredState.settings.scriptUrl)) {
       restoredState.settings.scriptUrl = scriptUrl.trim();
@@ -331,6 +358,7 @@ export async function restoreFromGoogleSheet(scriptUrl) {
     return {
       ok: true,
       empty: false,
+      cloudHadAuthProfile,
       state: restoredState,
       summary: {
         sessions: restoredState.sessions.length,
@@ -386,10 +414,16 @@ export async function runTwoWaySync(scriptUrl, onStatusChange = null) {
     }
 
     lastSyncError = null;
+    if (!pullRes.empty && pullRes.state?.authProfile && !pullRes.cloudHadAuthProfile && !cloudAuthBackfillQueued) {
+      cloudAuthBackfillQueued = true;
+      enqueueSyncItem(buildBackupSnapshotPayload(pullRes.state, 'AUTH_PROFILE_BACKFILL'));
+    }
+
     return {
       ok: true,
       syncedCount: pushRes.syncedCount || 0,
       restored: !pullRes.empty && Boolean(pullRes.state),
+      cloudHadAuthProfile: Boolean(pullRes.cloudHadAuthProfile),
       empty: Boolean(pullRes.empty),
       state: pullRes.state || null,
     };
@@ -397,5 +431,11 @@ export async function runTwoWaySync(scriptUrl, onStatusChange = null) {
     syncInProgress = false;
     twoWayLock = false;
     if (onStatusChange) onStatusChange();
+    if (loadSyncQueue().length > 0 && (typeof navigator === 'undefined' || navigator.onLine)) {
+      // Pull ke dauran ya backfill me naya item queue hua ho toh turant push karein
+      setTimeout(() => {
+        processSyncQueue(scriptUrl, onStatusChange).catch(() => {});
+      }, 0);
+    }
   }
 }

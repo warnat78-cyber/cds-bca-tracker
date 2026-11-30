@@ -9,11 +9,13 @@ import {
   getLocalDateKey,
   loadState,
   parseBackupJson,
+  resolvePreferredAuthProfile,
   saveState,
   saveSyncQueue,
   shiftLocalDateKey,
 } from './storage.js';
 import {
+  buildBackupSnapshotPayload,
   buildFitnessLogPayload,
   buildJournalLogPayload,
   buildSessionLogPayload,
@@ -33,10 +35,13 @@ import {
 } from './timer.js';
 import {
   clearLockSessionFlags,
-  createAuthProfile,
+  clearOfflineAuthProfile,
+  createAndPersistAuthProfile,
   isAppLocked,
+  loadOfflineAuthProfile,
   markSessionLocked,
   markSessionUnlocked,
+  persistOfflineAuthProfile,
   resetPasswordWithPin,
   updateSecurityProfile,
   verifyCredentials,
@@ -923,8 +928,13 @@ function renderAccountSecuritySettings() {
   if (userInput && document.activeElement !== userInput) userInput.value = profile.username || '';
 }
 
-// Offline Auth Lock Screen UI ko state.authProfile ke hisaab se sync karta hai
+// Offline Auth Lock Screen UI ko state.authProfile aur dedicated localStorage ke hisaab se sync karta hai
 function syncAuthUI(forcedSubMode = null) {
+  const effectiveProfile = resolvePreferredAuthProfile(loadOfflineAuthProfile(), state.authProfile);
+  if (effectiveProfile) {
+    state.authProfile = effectiveProfile;
+  }
+
   const overlay = document.getElementById('auth-overlay');
   const appShell = document.getElementById('app-shell');
   const setupForm = document.getElementById('auth-setup-form');
@@ -1075,9 +1085,15 @@ async function performTwoWayBackgroundSync(showFeedback = false) {
   const result = await runTwoWaySync(state.settings.scriptUrl, updateSyncStatusUI);
 
   if (result.ok && result.restored && result.state) {
-    const changed = JSON.stringify(result.state) !== JSON.stringify(state);
+    // Cloud restore ke dauran local valid authProfile ko kabhi null/missing se overwrite na hone dein
+    const localAuth = resolvePreferredAuthProfile(loadOfflineAuthProfile(), state.authProfile);
+    const mergedResultState = {
+      ...result.state,
+      authProfile: resolvePreferredAuthProfile(localAuth, result.state.authProfile),
+    };
+    const changed = JSON.stringify(mergedResultState) !== JSON.stringify(state);
     if (changed) {
-      const saved = saveState(result.state);
+      const saved = saveState(mergedResultState);
       if (saved.ok) {
         state = saved.state;
       }
@@ -1150,8 +1166,9 @@ function registerServiceWorker() {
   }
 
   let refreshing = false;
+  const hadController = Boolean(navigator.serviceWorker.controller);
   navigator.serviceWorker.addEventListener('controllerchange', () => {
-    if (refreshing) return;
+    if (!hadController || refreshing) return;
     refreshing = true;
     window.location.reload();
   });
@@ -1213,9 +1230,13 @@ function setupEventListeners() {
   document.getElementById('settings-lock-now-btn').addEventListener('click', triggerLock);
 
   // Offline Profile Creation Form
-  document.getElementById('auth-setup-form').addEventListener('submit', async (e) => {
+  const setupFormEl = document.getElementById('auth-setup-form');
+  let setupInProgress = false;
+  setupFormEl.addEventListener('submit', async (e) => {
     e.preventDefault();
+    if (setupInProgress) return;
     const errEl = document.getElementById('auth-setup-error');
+    const submitBtn = setupFormEl.querySelector('button[type="submit"]');
     errEl.hidden = true;
 
     const displayName = document.getElementById('auth-setup-name').value;
@@ -1230,8 +1251,10 @@ function setupEventListeners() {
       return;
     }
 
+    setupInProgress = true;
+    if (submitBtn) submitBtn.disabled = true;
     try {
-      const profile = await createAuthProfile({
+      const profile = await createAndPersistAuthProfile({
         displayName,
         username,
         password,
@@ -1244,10 +1267,18 @@ function setupEventListeners() {
       markSessionUnlocked(profile.autoLockOnOpen);
       e.target.reset();
       syncAuthUI();
+
+      // Naya offline authProfile turant Google Sheet ke Full_Backup_Snapshot me sync karne ke liye queue/push karein
+      enqueueSyncItem(buildBackupSnapshotPayload(state, 'PROFILE_CREATED'));
+      triggerAutoSync(false);
+
       showToast(`Profile created! Welcome, ${profile.displayName}`);
     } catch (err) {
       errEl.textContent = err.message || 'Profile create nahi ho saki.';
       errEl.hidden = false;
+    } finally {
+      setupInProgress = false;
+      if (submitBtn) submitBtn.disabled = false;
     }
   });
 
@@ -1306,9 +1337,11 @@ function setupEventListeners() {
       return;
     }
 
-    state.authProfile = res.profile;
+    state.authProfile = persistOfflineAuthProfile(res.profile);
     const saved = saveState(state);
     if (saved.ok) state = saved.state;
+    enqueueSyncItem(buildBackupSnapshotPayload(state, 'PASSWORD_RESET'));
+    triggerAutoSync(false);
     e.target.reset();
     syncAuthUI('login');
     document.getElementById('auth-login-username').value = state.authProfile.username;
@@ -1318,12 +1351,17 @@ function setupEventListeners() {
   // Settings: Auto-Lock Toggle & Update Username/Password Form
   document.getElementById('set-auto-lock').addEventListener('change', (e) => {
     if (!state.authProfile) return;
-    state.authProfile.autoLockOnOpen = Boolean(e.target.checked);
+    const enabled = Boolean(e.target.checked);
+    state.authProfile.autoLock = enabled;
+    state.authProfile.autoLockOnOpen = enabled;
     state.authProfile.updatedAt = Date.now();
+    state.authProfile = persistOfflineAuthProfile(state.authProfile);
     const res = saveState(state);
     if (res.ok) state = res.state;
-    markSessionUnlocked(state.authProfile.autoLockOnOpen);
-    showToast(`Auto-Lock on App Open ${state.authProfile.autoLockOnOpen ? 'ON' : 'OFF'}`);
+    markSessionUnlocked(enabled);
+    enqueueSyncItem(buildBackupSnapshotPayload(state, 'AUTO_LOCK_UPDATED'));
+    triggerAutoSync(false);
+    showToast(`Auto-Lock on App Open ${enabled ? 'ON' : 'OFF'}`);
   });
 
   document.getElementById('account-security-form').addEventListener('submit', async (e) => {
@@ -1349,9 +1387,11 @@ function setupEventListeners() {
       return;
     }
 
-    state.authProfile = res.profile;
+    state.authProfile = persistOfflineAuthProfile(res.profile);
     const saved = saveState(state);
     if (saved.ok) state = saved.state;
+    enqueueSyncItem(buildBackupSnapshotPayload(state, 'SECURITY_PROFILE_UPDATED'));
+    triggerAutoSync(false);
     document.getElementById('sec-current-password').value = '';
     document.getElementById('sec-new-password').value = '';
     renderAccountSecuritySettings();
@@ -1802,9 +1842,14 @@ function setupEventListeners() {
 
     timer.discard();
     clearLockSessionFlags();
+    clearOfflineAuthProfile();
     state = structuredClone(DEFAULT_STATE);
-    saveState(state);
+    saveState(state, { allowClearAuth: true });
     saveSyncQueue([]);
+    document.getElementById('auth-login-username').value = '';
+    document.getElementById('auth-login-password').value = '';
+    document.getElementById('sec-display-name').value = '';
+    document.getElementById('sec-username').value = '';
     renderSettingsForm();
     loadJournalFormForDate(getLocalDateKey());
     renderAll(true);
