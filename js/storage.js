@@ -15,6 +15,7 @@ export const DEFAULT_BCA_SUBJECTS = [
 
 export const DEFAULT_STATE = {
   version: 1,
+  authProfile: null,
   settings: {
     cdsTargetMin: 180,      // 3.0 hrs default
     bcaTargetMin: 210,      // 3.5 hrs default
@@ -108,6 +109,22 @@ function isValidDateKey(str) {
 export function normalizeState(raw) {
   const base = structuredClone(DEFAULT_STATE);
   if (!raw || typeof raw !== 'object') return base;
+
+  // Offline lock/auth profile ko safely validate karta hai (cloud sync aur backup me preserve hota hai)
+  if (raw.authProfile && typeof raw.authProfile === 'object' && raw.authProfile.username && raw.authProfile.passwordHash) {
+    base.authProfile = {
+      displayName: typeof raw.authProfile.displayName === 'string'
+        ? raw.authProfile.displayName.trim().slice(0, 60) || 'Cadet'
+        : 'Cadet',
+      username: String(raw.authProfile.username).trim().slice(0, 40),
+      salt: typeof raw.authProfile.salt === 'string' ? raw.authProfile.salt.slice(0, 80) : '',
+      passwordHash: String(raw.authProfile.passwordHash).slice(0, 128),
+      pinHash: typeof raw.authProfile.pinHash === 'string' ? raw.authProfile.pinHash.slice(0, 128) : '',
+      autoLockOnOpen: raw.authProfile.autoLockOnOpen !== false,
+      createdAt: Number.isFinite(Number(raw.authProfile.createdAt)) ? Number(raw.authProfile.createdAt) : Date.now(),
+      updatedAt: Number.isFinite(Number(raw.authProfile.updatedAt)) ? Number(raw.authProfile.updatedAt) : Date.now(),
+    };
+  }
 
   if (raw.settings && typeof raw.settings === 'object') {
     base.settings.cdsTargetMin = clampInt(raw.settings.cdsTargetMin, 0, 1440, base.settings.cdsTargetMin);
@@ -333,7 +350,7 @@ export function parseBackupJson(jsonText) {
       return { ok: false, error: 'Invalid JSON structure.' };
     }
     const candidate = parsed.data && typeof parsed.data === 'object' ? parsed.data : parsed;
-    if (!candidate.settings && !Array.isArray(candidate.sessions) && !candidate.journalByDate) {
+    if (!candidate.settings && !Array.isArray(candidate.sessions) && !candidate.journalByDate && !candidate.authProfile) {
       return { ok: false, error: 'Backup format recognized nahi hua.' };
     }
     const cleanState = normalizeState(candidate);

@@ -1,5 +1,5 @@
 // Service Worker: App ko 100% offline chalane ke liye sabhi local files cache karta hai
-const CACHE_NAME = 'cds-bca-command-v6';
+const CACHE_NAME = 'cds-bca-command-v9';
 
 const APP_SHELL_ASSETS = [
   './',
@@ -7,9 +7,11 @@ const APP_SHELL_ASSETS = [
   './manifest.json',
   './css/style.css',
   './js/storage.js',
+  './js/auth.js',
   './js/sync.js',
   './js/timer.js',
   './js/charts.js',
+  './js/report.js',
   './js/app.js',
   './icons/icon.svg',
   './icons/icon-192.png',
@@ -36,35 +38,51 @@ self.addEventListener('activate', (event) => {
   );
 });
 
-// Fetch phase: Offline-first strategy (Google Apps Script API calls ko bypass karke local assets cache se serve karta hai)
+// Fetch phase: Code/HTML ke liye Network-First (online update + offline cache fallback), icons ke liye Cache-First
 self.addEventListener('fetch', (event) => {
   if (event.request.method !== 'GET') return;
 
   const requestUrl = new URL(event.request.url);
   if (requestUrl.origin !== self.location.origin) return;
 
-  event.respondWith(
-    caches.match(event.request).then((cachedResponse) => {
-      if (cachedResponse) {
-        return cachedResponse;
-      }
-      return fetch(event.request)
+  const isCodeOrDoc =
+    event.request.mode === 'navigate' ||
+    /\.(html|css|js|json)$/i.test(requestUrl.pathname) ||
+    requestUrl.pathname.endsWith('/');
+
+  if (isCodeOrDoc) {
+    event.respondWith(
+      fetch(event.request)
         .then((networkResponse) => {
-          if (!networkResponse || networkResponse.status !== 200 || networkResponse.type !== 'basic') {
-            return networkResponse;
+          if (networkResponse && networkResponse.status === 200 && networkResponse.type === 'basic') {
+            const copy = networkResponse.clone();
+            caches.open(CACHE_NAME).then((cache) => cache.put(event.request, copy));
           }
-          const responseToCache = networkResponse.clone();
-          caches.open(CACHE_NAME).then((cache) => {
-            cache.put(event.request, responseToCache);
-          });
           return networkResponse;
         })
-        .catch(() => {
-          if (event.request.mode === 'navigate') {
-            return caches.match('./index.html');
-          }
-          return new Response('Offline', { status: 503, statusText: 'Offline' });
-        });
+        .catch(() =>
+          caches.match(event.request).then((cached) => {
+            if (cached) return cached;
+            if (event.request.mode === 'navigate') {
+              return caches.match('./index.html');
+            }
+            return new Response('Offline', { status: 503, statusText: 'Offline' });
+          })
+        )
+    );
+    return;
+  }
+
+  event.respondWith(
+    caches.match(event.request).then((cachedResponse) => {
+      if (cachedResponse) return cachedResponse;
+      return fetch(event.request).then((networkResponse) => {
+        if (networkResponse && networkResponse.status === 200 && networkResponse.type === 'basic') {
+          const copy = networkResponse.clone();
+          caches.open(CACHE_NAME).then((cache) => cache.put(event.request, copy));
+        }
+        return networkResponse;
+      });
     })
   );
 });

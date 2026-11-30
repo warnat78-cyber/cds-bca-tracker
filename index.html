@@ -15,7 +15,7 @@
 <body>
   <a href="#main-content" class="skip-link visually-hidden">Skip to main content</a>
 
-  <div class="app-shell">
+  <div class="app-shell" id="app-shell">
     <header class="app-header">
       <div class="brand">
         <svg class="brand-icon" aria-hidden="true" viewBox="0 0 64 64" width="32" height="32">
@@ -38,6 +38,10 @@
           <span aria-hidden="true">&#128293;</span>
           <span id="header-streak-count">0d</span>
         </span>
+        <button type="button" id="header-lock-btn" class="lock-pill" title="Lock Command Center" hidden>
+          <span aria-hidden="true">&#128274;</span>
+          <span>Lock</span>
+        </button>
       </div>
     </header>
 
@@ -598,12 +602,20 @@
                 <fieldset class="radio-group">
                   <legend>Report Time Range</legend>
                   <label class="radio-option">
+                    <input type="radio" name="reportRange" value="today">
+                    <span>Today</span>
+                  </label>
+                  <label class="radio-option">
                     <input type="radio" name="reportRange" value="7" checked>
-                    <span>Weekly (Last 7 Days)</span>
+                    <span>Last 7 Days</span>
                   </label>
                   <label class="radio-option">
                     <input type="radio" name="reportRange" value="30">
-                    <span>Monthly (Last 30 Days)</span>
+                    <span>Last 30 Days</span>
+                  </label>
+                  <label class="radio-option">
+                    <input type="radio" name="reportRange" value="all">
+                    <span>All Time</span>
                   </label>
                   <label class="radio-option">
                     <input type="radio" name="reportRange" value="custom">
@@ -623,7 +635,7 @@
                 </div>
 
                 <div class="btn-row">
-                  <button type="submit" class="btn btn-primary">Generate PDF Report</button>
+                  <button type="submit" class="btn btn-primary">Generate Detailed PDF Report</button>
                 </div>
               </form>
             </section>
@@ -695,6 +707,56 @@
           </section>
 
           <div class="stack-col">
+            <section class="card" aria-labelledby="account-sec-heading">
+              <div class="card-header">
+                <h2 id="account-sec-heading">Account &amp; Security</h2>
+                <span id="sec-profile-badge" class="badge-cds">Protected</span>
+              </div>
+              <p id="sec-profile-summary" class="muted-copy">Offline SHA-256 profile lock active hai.</p>
+
+              <div class="security-toggles">
+                <label class="checkbox-row" for="set-auto-lock">
+                  <input type="checkbox" id="set-auto-lock" checked>
+                  <span>Auto-Lock on App Open</span>
+                </label>
+                <button type="button" id="settings-lock-now-btn" class="btn btn-sm btn-secondary">Lock Now</button>
+              </div>
+
+              <form id="account-security-form" class="stacked-form sub-section" aria-labelledby="account-sec-heading">
+                <div class="two-col-compact">
+                  <div class="field">
+                    <label for="sec-display-name">Display Name</label>
+                    <input type="text" id="sec-display-name" name="displayName" autocomplete="name" maxlength="60" required>
+                  </div>
+                  <div class="field">
+                    <label for="sec-username">Username</label>
+                    <input type="text" id="sec-username" name="username" autocomplete="username" autocorrect="off" autocapitalize="none" spellcheck="false" maxlength="40" required>
+                  </div>
+                </div>
+
+                <div class="two-col-compact">
+                  <div class="field">
+                    <label for="sec-current-password">Current Password</label>
+                    <div class="password-wrap">
+                      <input type="password" id="sec-current-password" name="currentPassword" autocomplete="current-password" required>
+                      <button type="button" class="pw-toggle-btn" data-toggle-pw="sec-current-password" aria-pressed="false" aria-label="Show current password">Show</button>
+                    </div>
+                  </div>
+                  <div class="field">
+                    <label for="sec-new-password">New Password (Optional)</label>
+                    <div class="password-wrap">
+                      <input type="password" id="sec-new-password" name="newPassword" autocomplete="new-password" minlength="4" placeholder="Leave blank to keep same">
+                      <button type="button" class="pw-toggle-btn" data-toggle-pw="sec-new-password" aria-pressed="false" aria-label="Show new password">Show</button>
+                    </div>
+                  </div>
+                </div>
+
+                <div>
+                  <button type="submit" class="btn btn-primary">Update Username / Password</button>
+                </div>
+              </form>
+            </section>
+
             <section class="card" aria-labelledby="cloud-sync-heading">
               <div class="card-header">
                 <h2 id="cloud-sync-heading">Google Sheets Auto-Sync</h2>
@@ -760,6 +822,110 @@
       </section>
     </main>
   </div>
+
+  <!-- Offline Security & Lock Overlay -->
+  <section id="auth-overlay" class="auth-overlay" aria-labelledby="auth-heading" hidden>
+    <div class="auth-card">
+      <div class="auth-brand">
+        <svg class="brand-icon" aria-hidden="true" viewBox="0 0 64 64" width="40" height="40">
+          <path d="M32 6 L54 14 V31 C54 44 44 54 32 58 C20 54 10 44 10 31 V14 Z" fill="#162238" stroke="#22c55e" stroke-width="3.5"/>
+          <path d="M32 15 L35 23 H43 L37 28 L39 36 L32 31 L25 36 L27 28 L21 23 H29 Z" fill="#22c55e"/>
+          <path d="M23 41 L18 45 L23 49 M41 41 L46 45 L41 49 M34 40 L30 50" fill="none" stroke="#38bdf8" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+        <div>
+          <h1 id="auth-heading" class="auth-title">Create Offline Profile</h1>
+          <p id="auth-subtitle" class="auth-subtitle">100% offline SHA-256 lock for your CDS &amp; BCA Command Center</p>
+        </div>
+      </div>
+
+      <p id="auth-timer-note" class="auth-timer-note" hidden></p>
+
+      <!-- First-Time Account Setup Form -->
+      <form id="auth-setup-form" class="stacked-form" aria-labelledby="auth-heading">
+        <div class="field">
+          <label for="auth-setup-name">Display Name</label>
+          <input type="text" id="auth-setup-name" name="displayName" autocomplete="name" enterkeyhint="next" maxlength="60" required placeholder="E.g., Cadet Rahul">
+        </div>
+        <div class="field">
+          <label for="auth-setup-username">Username</label>
+          <input type="text" id="auth-setup-username" name="username" autocomplete="username" autocorrect="off" autocapitalize="none" spellcheck="false" enterkeyhint="next" maxlength="40" required placeholder="E.g., rahul_cds">
+        </div>
+        <div class="field">
+          <label for="auth-setup-password">Password</label>
+          <div class="password-wrap">
+            <input type="password" id="auth-setup-password" name="password" autocomplete="new-password" enterkeyhint="next" minlength="4" required placeholder="Min 4 characters">
+            <button type="button" class="pw-toggle-btn" data-toggle-pw="auth-setup-password" aria-pressed="false" aria-label="Show password">Show</button>
+          </div>
+        </div>
+        <div class="field">
+          <label for="auth-setup-confirm">Confirm Password</label>
+          <div class="password-wrap">
+            <input type="password" id="auth-setup-confirm" name="confirmPassword" autocomplete="new-password" enterkeyhint="next" minlength="4" required placeholder="Re-enter password">
+            <button type="button" class="pw-toggle-btn" data-toggle-pw="auth-setup-confirm" aria-pressed="false" aria-label="Show confirm password">Show</button>
+          </div>
+        </div>
+        <div class="field">
+          <label for="auth-setup-pin">4-Digit Recovery PIN</label>
+          <div class="password-wrap">
+            <input type="password" id="auth-setup-pin" name="recoveryPin" inputmode="numeric" pattern="\d{4}" maxlength="4" autocomplete="off" enterkeyhint="done" required placeholder="4 digits (e.g. 2026)">
+            <button type="button" class="pw-toggle-pw" data-toggle-pw="auth-setup-pin" aria-pressed="false" aria-label="Show recovery PIN">Show</button>
+          </div>
+        </div>
+        <p id="auth-setup-error" class="auth-error" role="alert" hidden></p>
+        <button type="submit" class="btn btn-cds">Create Offline Profile</button>
+      </form>
+
+      <!-- Login Form -->
+      <form id="auth-login-form" class="stacked-form" aria-labelledby="auth-heading" hidden>
+        <div class="field">
+          <label for="auth-login-username">Username</label>
+          <input type="text" id="auth-login-username" name="username" autocomplete="username" autocorrect="off" autocapitalize="none" spellcheck="false" enterkeyhint="next" required>
+        </div>
+        <div class="field">
+          <label for="auth-login-password">Password</label>
+          <div class="password-wrap">
+            <input type="password" id="auth-login-password" name="password" autocomplete="current-password" enterkeyhint="done" required>
+            <button type="button" class="pw-toggle-btn" data-toggle-pw="auth-login-password" aria-pressed="false" aria-label="Show password">Show</button>
+          </div>
+        </div>
+        <p id="auth-login-error" class="auth-error" role="alert" hidden></p>
+        <button type="submit" class="btn btn-primary">Sign In</button>
+        <div class="auth-footer-links">
+          <button type="button" id="auth-forgot-btn" class="btn-link">Forgot Password?</button>
+        </div>
+      </form>
+
+      <!-- Forgot Password / PIN Reset Form -->
+      <form id="auth-reset-form" class="stacked-form" aria-labelledby="auth-heading" hidden>
+        <div class="field">
+          <label for="auth-reset-pin">4-Digit Recovery PIN</label>
+          <div class="password-wrap">
+            <input type="password" id="auth-reset-pin" name="recoveryPin" inputmode="numeric" pattern="\d{4}" maxlength="4" autocomplete="off" enterkeyhint="next" required placeholder="Enter 4-digit PIN">
+            <button type="button" class="pw-toggle-btn" data-toggle-pw="auth-reset-pin" aria-pressed="false" aria-label="Show recovery PIN">Show</button>
+          </div>
+        </div>
+        <div class="field">
+          <label for="auth-reset-password">New Password</label>
+          <div class="password-wrap">
+            <input type="password" id="auth-reset-password" name="newPassword" autocomplete="new-password" enterkeyhint="next" minlength="4" required>
+            <button type="button" class="pw-toggle-btn" data-toggle-pw="auth-reset-password" aria-pressed="false" aria-label="Show new password">Show</button>
+          </div>
+        </div>
+        <div class="field">
+          <label for="auth-reset-confirm">Confirm New Password</label>
+          <div class="password-wrap">
+            <input type="password" id="auth-reset-confirm" name="confirmPassword" autocomplete="new-password" enterkeyhint="done" minlength="4" required>
+            <button type="button" class="pw-toggle-btn" data-toggle-pw="auth-reset-confirm" aria-pressed="false" aria-label="Show confirm password">Show</button>
+          </div>
+        </div>
+        <p id="auth-reset-error" class="auth-error" role="alert" hidden></p>
+        <div class="btn-row">
+          <button type="button" id="auth-back-login-btn" class="btn btn-outline">Back to Login</button>
+          <button type="submit" class="btn btn-cds">Reset Password</button>
+        </div>
+      </form>
+    </div>
+  </section>
 
   <!-- Native Modal Dialogs -->
   <dialog id="switch-timer-dialog" closedby="any" aria-labelledby="switch-dialog-title">

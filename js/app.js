@@ -32,6 +32,19 @@ import {
   formatHoursMinutes,
 } from './timer.js';
 import {
+  clearLockSessionFlags,
+  createAuthProfile,
+  isAppLocked,
+  markSessionLocked,
+  markSessionUnlocked,
+  resetPasswordWithPin,
+  updateSecurityProfile,
+  verifyCredentials,
+} from './auth.js';
+import {
+  generateDetailedPdfReport,
+} from './report.js';
+import {
   renderCategoryDonutChart,
   renderWeeklyBarChart,
 } from './charts.js';
@@ -377,7 +390,8 @@ function updateLiveTimersAndStats(forceCharts = false) {
   const snap = timer.getSnapshot();
   const todayKey = getLocalDateKey();
 
-  // 1. Global Sticky Timer Strip
+  // 1. Global Sticky Timer Strip (aur lock overlay background timer banner)
+  updateLockedTimerBanner(snap);
   const bar = document.getElementById('global-timer-bar');
   if (snap.active) {
     bar.hidden = false;
@@ -877,161 +891,104 @@ function renderSettingsForm() {
   document.getElementById('set-pullup-target').value = state.settings.pullupTarget;
   document.getElementById('set-situp-target').value = state.settings.situpTarget;
   document.getElementById('set-script-url').value = state.settings.scriptUrl || PLACEHOLDER_SCRIPT_URL;
+  renderAccountSecuritySettings();
 }
 
-// 1-Click Offline PDF Report Generator (@media print + window.print)
-function generateAndPrintReport(startDateKey, endDateKey) {
-  const container = document.getElementById('print-report');
-  const inRange = (d) => d >= startDateKey && d <= endDateKey;
+function renderAccountSecuritySettings() {
+  const profile = state.authProfile;
+  const badge = document.getElementById('sec-profile-badge');
+  const summary = document.getElementById('sec-profile-summary');
+  const autoLockCb = document.getElementById('set-auto-lock');
+  const nameInput = document.getElementById('sec-display-name');
+  const userInput = document.getElementById('sec-username');
+  const lockHeaderBtn = document.getElementById('header-lock-btn');
 
-  const sessions = state.sessions.filter((s) => inRange(s.date));
-  const runs = state.runs.filter((r) => inRange(r.date));
-  const ssbNotes = state.ssbNotes.filter((n) => inRange(n.date));
-  const journals = Object.entries(state.journalByDate)
-    .filter(([d]) => inRange(d))
-    .sort(([a], [b]) => b.localeCompare(a));
-
-  let cdsMs = 0;
-  let bcaMs = 0;
-  let physMs = 0;
-  const bySub = new Map();
-
-  for (const s of sessions) {
-    if (s.category === 'cds') cdsMs += s.durationMs;
-    else if (s.category === 'bca') bcaMs += s.durationMs;
-    else if (s.category === 'physical') physMs += s.durationMs;
-
-    const key = `${s.category.toUpperCase()} — ${s.subCategory}`;
-    bySub.set(key, (bySub.get(key) || 0) + s.durationMs);
-  }
-  const totalMs = cdsMs + bcaMs + physMs;
-
-  let totalPushups = 0;
-  let totalPullups = 0;
-  let totalSitups = 0;
-  for (const [d, reps] of Object.entries(state.repsByDate)) {
-    if (!inRange(d)) continue;
-    totalPushups += reps.pushups || 0;
-    totalPullups += reps.pullups || 0;
-    totalSitups += reps.situps || 0;
+  if (lockHeaderBtn) {
+    lockHeaderBtn.hidden = !profile;
   }
 
-  const streaks = calculateStreaks(state, timer.getSnapshot().elapsedByDate);
-
-  const header = el('div', { className: 'print-header' },
-    el('div', {},
-      el('h1', { textContent: 'CDS & BCA Command Center — Tactical Report' }),
-      el('p', { textContent: `Period: ${formatDateNice(startDateKey, true)} to ${formatDateNice(endDateKey, true)}` })
-    ),
-    el('div', { className: 'print-meta' },
-      el('div', { textContent: `Generated: ${new Date().toLocaleString('en-IN')}` }),
-      el('div', { textContent: `Streak: ${streaks.currentStreak} days (Best: ${streaks.bestStreak} days)` })
-    )
-  );
-
-  const kpiSection = el('div', { className: 'print-section' },
-    el('h2', { textContent: '1. Executive Summary' }),
-    el('div', { className: 'print-kpi-row' },
-      el('div', { className: 'print-kpi-box' },
-        el('strong', { textContent: formatHoursMinutes(totalMs) }),
-        el('span', { textContent: `Total Logged (${sessions.length} sessions)` })
-      ),
-      el('div', { className: 'print-kpi-box' },
-        el('strong', { textContent: formatHoursMinutes(cdsMs) }),
-        el('span', { textContent: `CDS Study (${totalMs ? Math.round((cdsMs / totalMs) * 100) : 0}%)` })
-      ),
-      el('div', { className: 'print-kpi-box' },
-        el('strong', { textContent: formatHoursMinutes(bcaMs) }),
-        el('span', { textContent: `BCA & Coding (${totalMs ? Math.round((bcaMs / totalMs) * 100) : 0}%)` })
-      ),
-      el('div', { className: 'print-kpi-box' },
-        el('strong', { textContent: formatHoursMinutes(physMs) }),
-        el('span', { textContent: `Army Physical (${totalMs ? Math.round((physMs / totalMs) * 100) : 0}%)` })
-      )
-    )
-  );
-
-  const subRows = [...bySub.entries()].sort((a, b) => b[1] - a[1]).map(([label, ms]) => {
-    const hrsDec = Number((ms / 3_600_000).toFixed(2));
-    return el('tr', {},
-      el('td', { textContent: label }),
-      el('td', { textContent: `${formatHoursMinutes(ms)} (${hrsDec}h)` }),
-      el('td', { textContent: `${totalMs ? Math.round((ms / totalMs) * 100) : 0}%` })
-    );
-  });
-  if (subRows.length === 0) {
-    subRows.push(el('tr', {}, el('td', { colspan: '3', textContent: 'No timed sessions logged in this range.' })));
+  if (!profile) {
+    if (badge) badge.textContent = 'No Profile';
+    if (summary) summary.textContent = 'Lock screen par offline profile create karein.';
+    if (autoLockCb) autoLockCb.checked = true;
+    return;
   }
 
-  const subSection = el('div', { className: 'print-section' },
-    el('h2', { textContent: '2. Subject & Coding Time Breakdown' }),
-    el('table', { className: 'print-table' },
-      el('thead', {}, el('tr', {},
-        el('th', { textContent: 'Module / Subject' }),
-        el('th', { textContent: 'Duration' }),
-        el('th', { textContent: 'Share %' })
-      )),
-      el('tbody', {}, ...subRows)
-    )
-  );
+  if (badge) badge.textContent = `@${profile.username}`;
+  if (summary) {
+    summary.textContent = `Logged in as ${profile.displayName} (@${profile.username}) • Offline SHA-256 protected`;
+  }
+  if (autoLockCb) autoLockCb.checked = profile.autoLockOnOpen !== false;
+  if (nameInput && document.activeElement !== nameInput) nameInput.value = profile.displayName || '';
+  if (userInput && document.activeElement !== userInput) userInput.value = profile.username || '';
+}
 
-  const runRows = runs.map((r) =>
-    el('tr', {},
-      el('td', { textContent: formatDateNice(r.date, true) }),
-      el('td', { textContent: `${r.distanceKm} km` }),
-      el('td', { textContent: formatDurationHMS(r.durationMs) }),
-      el('td', { textContent: formatPace(r.durationMs, r.distanceKm) }),
-      el('td', { textContent: `${r.laps?.length || 0}` })
-    )
-  );
-  if (runRows.length === 0) {
-    runRows.push(el('tr', {}, el('td', { colspan: '5', textContent: 'No runs recorded in this period.' })));
+// Offline Auth Lock Screen UI ko state.authProfile ke hisaab se sync karta hai
+function syncAuthUI(forcedSubMode = null) {
+  const overlay = document.getElementById('auth-overlay');
+  const appShell = document.getElementById('app-shell');
+  const setupForm = document.getElementById('auth-setup-form');
+  const loginForm = document.getElementById('auth-login-form');
+  const resetForm = document.getElementById('auth-reset-form');
+  const heading = document.getElementById('auth-heading');
+  const subtitle = document.getElementById('auth-subtitle');
+
+  renderAccountSecuritySettings();
+
+  const locked = isAppLocked(state.authProfile);
+  if (!locked) {
+    overlay.hidden = true;
+    appShell.removeAttribute('inert');
+    return;
   }
 
-  const physSection = el('div', { className: 'print-section' },
-    el('h2', { textContent: '3. Army Physical Fitness (Runs & Reps)' }),
-    el('p', { textContent: `Total Reps — Pushups: ${totalPushups} | Pull-ups/Chin-ups: ${totalPullups} | Situps: ${totalSitups}` }),
-    el('table', { className: 'print-table' },
-      el('thead', {}, el('tr', {},
-        el('th', { textContent: 'Date' }),
-        el('th', { textContent: 'Distance' }),
-        el('th', { textContent: 'Time' }),
-        el('th', { textContent: 'Pace' }),
-        el('th', { textContent: 'Laps' })
-      )),
-      el('tbody', {}, ...runRows)
-    )
-  );
+  overlay.hidden = false;
+  appShell.setAttribute('inert', '');
 
-  const ssbNodes = ssbNotes.length > 0
-    ? ssbNotes.map((n) => el('div', { className: 'print-entry' },
-        el('strong', { textContent: `[${n.tag}] ${formatDateNice(n.date, true)}: ` }),
-        el('span', { textContent: n.text })
-      ))
-    : [el('p', { textContent: 'No SSB prep notes in this range.' })];
+  document.getElementById('auth-setup-error').hidden = true;
+  document.getElementById('auth-login-error').hidden = true;
+  document.getElementById('auth-reset-error').hidden = true;
 
-  const ssbSection = el('div', { className: 'print-section' },
-    el('h2', { textContent: '4. SSB & Current Affairs Notes' }),
-    ...ssbNodes
-  );
+  if (!state.authProfile) {
+    heading.textContent = 'Create Offline Profile';
+    subtitle.textContent = '100% offline SHA-256 lock setup karein (internet ke bina bhi chalega)';
+    setupForm.hidden = false;
+    loginForm.hidden = true;
+    resetForm.hidden = true;
+    return;
+  }
 
-  const journalNodes = journals.length > 0
-    ? journals.map(([dk, j]) => el('div', { className: 'print-entry' },
-        el('strong', { textContent: formatDateNice(dk, true) }),
-        j.topics ? el('div', { textContent: `Topics: ${j.topics}` }) : null,
-        j.codingProgress ? el('div', { textContent: `Coding: ${j.codingProgress}` }) : null,
-        j.summary ? el('div', { textContent: `Summary: ${j.summary}` }) : null,
-        j.tomorrowGoal ? el('div', { textContent: `Next Target: ${j.tomorrowGoal}` }) : null
-      ))
-    : [el('p', { textContent: 'No daily journal entries in this range.' })];
+  if (forcedSubMode === 'reset') {
+    heading.textContent = 'Recover Offline Password';
+    subtitle.textContent = `Account @${state.authProfile.username} ke liye 4-Digit Recovery PIN enter karein`;
+    setupForm.hidden = true;
+    loginForm.hidden = true;
+    resetForm.hidden = false;
+    return;
+  }
 
-  const journalSection = el('div', { className: 'print-section' },
-    el('h2', { textContent: '5. Daily Mission Diary' }),
-    ...journalNodes
-  );
+  heading.textContent = 'Command Center Locked';
+  subtitle.textContent = `Welcome back, ${state.authProfile.displayName}. Continue karne ke liye sign in karein.`;
+  setupForm.hidden = true;
+  loginForm.hidden = false;
+  resetForm.hidden = true;
 
-  container.replaceChildren(header, kpiSection, subSection, physSection, ssbSection, journalSection);
-  window.print();
+  const loginUserInput = document.getElementById('auth-login-username');
+  if (loginUserInput && !loginUserInput.value) {
+    loginUserInput.value = state.authProfile.username;
+  }
+}
+
+function updateLockedTimerBanner(snap) {
+  const noteEl = document.getElementById('auth-timer-note');
+  if (!noteEl) return;
+  if (!snap?.active) {
+    noteEl.hidden = true;
+    return;
+  }
+  noteEl.hidden = false;
+  const stateLabel = snap.active.isRunning ? 'running in background' : 'paused';
+  noteEl.textContent = `⏱️ Active timer ${stateLabel}: ${snap.active.subCategory} (${formatDurationHMS(snap.elapsedMs)})`;
 }
 
 function switchView(viewName) {
@@ -1137,6 +1094,7 @@ async function performTwoWayBackgroundSync(showFeedback = false) {
       }
 
       renderAll(true);
+      syncAuthUI();
     }
   }
 
@@ -1190,9 +1148,18 @@ function registerServiceWorker() {
     statusText.textContent = 'Service Worker is browser me supported nahi hai.';
     return;
   }
+
+  let refreshing = false;
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (refreshing) return;
+    refreshing = true;
+    window.location.reload();
+  });
+
   navigator.serviceWorker
-    .register('./sw.js')
+    .register('./sw.js', { updateViaCache: 'none' })
     .then((reg) => {
+      reg.update().catch(() => {});
       statusText.textContent = reg.active
         ? 'Offline Ready ✓ — Sabhi files locally cached hain (bina internet bhi chalega).'
         : 'Offline cache initialize ho raha hai...';
@@ -1214,9 +1181,181 @@ function setupEventListeners() {
 
   // Quick PDF button in header
   document.getElementById('quick-pdf-btn').addEventListener('click', () => {
-    const end = getLocalDateKey();
-    const start = shiftLocalDateKey(end, -6);
-    generateAndPrintReport(start, end);
+    generateDetailedPdfReport({
+      state,
+      activeElapsedByDate: timer.getSnapshot().elapsedByDate,
+      rangeType: '7',
+    });
+  });
+
+  // Show/Hide Password Toggle Buttons
+  document.querySelectorAll('.pw-toggle-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const targetId = btn.getAttribute('data-toggle-pw');
+      const input = targetId ? document.getElementById(targetId) : null;
+      if (!input) return;
+      const showing = input.type === 'text';
+      input.type = showing ? 'password' : 'text';
+      btn.textContent = showing ? 'Show' : 'Hide';
+      btn.setAttribute('aria-pressed', showing ? 'false' : 'true');
+    });
+  });
+
+  // Lock Button in Header & Settings
+  const triggerLock = () => {
+    if (!state.authProfile) return;
+    markSessionLocked();
+    syncAuthUI('login');
+    document.getElementById('auth-login-password').value = '';
+    document.getElementById('auth-login-password').focus();
+  };
+  document.getElementById('header-lock-btn').addEventListener('click', triggerLock);
+  document.getElementById('settings-lock-now-btn').addEventListener('click', triggerLock);
+
+  // Offline Profile Creation Form
+  document.getElementById('auth-setup-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const errEl = document.getElementById('auth-setup-error');
+    errEl.hidden = true;
+
+    const displayName = document.getElementById('auth-setup-name').value;
+    const username = document.getElementById('auth-setup-username').value;
+    const password = document.getElementById('auth-setup-password').value;
+    const confirm = document.getElementById('auth-setup-confirm').value;
+    const recoveryPin = document.getElementById('auth-setup-pin').value;
+
+    if (password !== confirm) {
+      errEl.textContent = 'Password aur Confirm Password match nahi kar rahe.';
+      errEl.hidden = false;
+      return;
+    }
+
+    try {
+      const profile = await createAuthProfile({
+        displayName,
+        username,
+        password,
+        recoveryPin,
+        autoLockOnOpen: true,
+      });
+      state.authProfile = profile;
+      const res = saveState(state);
+      if (res.ok) state = res.state;
+      markSessionUnlocked(profile.autoLockOnOpen);
+      e.target.reset();
+      syncAuthUI();
+      showToast(`Profile created! Welcome, ${profile.displayName}`);
+    } catch (err) {
+      errEl.textContent = err.message || 'Profile create nahi ho saki.';
+      errEl.hidden = false;
+    }
+  });
+
+  // Offline Login Form
+  document.getElementById('auth-login-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const errEl = document.getElementById('auth-login-error');
+    errEl.hidden = true;
+
+    const username = document.getElementById('auth-login-username').value;
+    const password = document.getElementById('auth-login-password').value;
+
+    const valid = await verifyCredentials(state.authProfile, username, password);
+    if (!valid) {
+      errEl.textContent = 'Username ya Password galat hai.';
+      errEl.hidden = false;
+      return;
+    }
+
+    markSessionUnlocked(state.authProfile.autoLockOnOpen !== false);
+    document.getElementById('auth-login-password').value = '';
+    syncAuthUI();
+    showToast(`Unlocked — Jai Hind, ${state.authProfile.displayName}!`);
+  });
+
+  // Forgot Password / PIN Reset Navigation & Submit
+  document.getElementById('auth-forgot-btn').addEventListener('click', () => {
+    syncAuthUI('reset');
+    document.getElementById('auth-reset-pin').focus();
+  });
+
+  document.getElementById('auth-back-login-btn').addEventListener('click', () => {
+    syncAuthUI('login');
+    document.getElementById('auth-login-password').focus();
+  });
+
+  document.getElementById('auth-reset-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const errEl = document.getElementById('auth-reset-error');
+    errEl.hidden = true;
+
+    const pin = document.getElementById('auth-reset-pin').value;
+    const newPassword = document.getElementById('auth-reset-password').value;
+    const confirm = document.getElementById('auth-reset-confirm').value;
+
+    if (newPassword !== confirm) {
+      errEl.textContent = 'New Password aur Confirm Password match nahi kar rahe.';
+      errEl.hidden = false;
+      return;
+    }
+
+    const res = await resetPasswordWithPin(state.authProfile, pin, newPassword);
+    if (!res.ok) {
+      errEl.textContent = res.error;
+      errEl.hidden = false;
+      return;
+    }
+
+    state.authProfile = res.profile;
+    const saved = saveState(state);
+    if (saved.ok) state = saved.state;
+    e.target.reset();
+    syncAuthUI('login');
+    document.getElementById('auth-login-username').value = state.authProfile.username;
+    showToast('Password reset successful! Naye password se sign in karein.');
+  });
+
+  // Settings: Auto-Lock Toggle & Update Username/Password Form
+  document.getElementById('set-auto-lock').addEventListener('change', (e) => {
+    if (!state.authProfile) return;
+    state.authProfile.autoLockOnOpen = Boolean(e.target.checked);
+    state.authProfile.updatedAt = Date.now();
+    const res = saveState(state);
+    if (res.ok) state = res.state;
+    markSessionUnlocked(state.authProfile.autoLockOnOpen);
+    showToast(`Auto-Lock on App Open ${state.authProfile.autoLockOnOpen ? 'ON' : 'OFF'}`);
+  });
+
+  document.getElementById('account-security-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    if (!state.authProfile) {
+      showToast('Pehle lock screen se offline profile create karein.');
+      return;
+    }
+
+    const displayName = document.getElementById('sec-display-name').value;
+    const username = document.getElementById('sec-username').value;
+    const currentPassword = document.getElementById('sec-current-password').value;
+    const newPassword = document.getElementById('sec-new-password').value;
+
+    const res = await updateSecurityProfile(state.authProfile, {
+      displayName,
+      username,
+      currentPassword,
+      newPassword,
+    });
+    if (!res.ok) {
+      showToast(res.error);
+      return;
+    }
+
+    state.authProfile = res.profile;
+    const saved = saveState(state);
+    if (saved.ok) state = saved.state;
+    document.getElementById('sec-current-password').value = '';
+    document.getElementById('sec-new-password').value = '';
+    renderAccountSecuritySettings();
+    showToast('Account & security profile updated!');
   });
 
   // Global Sticky Timer Controls
@@ -1487,18 +1626,15 @@ function setupEventListeners() {
   document.getElementById('pdf-report-form').addEventListener('submit', (e) => {
     e.preventDefault();
     const selected = document.querySelector('input[name="reportRange"]:checked')?.value || '7';
-    const end = getLocalDateKey();
-    let start = shiftLocalDateKey(end, -6);
-    let endFinal = end;
-
-    if (selected === '30') {
-      start = shiftLocalDateKey(end, -29);
-    } else if (selected === 'custom') {
-      start = document.getElementById('report-start-date').value || start;
-      endFinal = document.getElementById('report-end-date').value || end;
-      if (start > endFinal) [start, endFinal] = [endFinal, start];
-    }
-    generateAndPrintReport(start, endFinal);
+    const customStart = document.getElementById('report-start-date').value;
+    const customEnd = document.getElementById('report-end-date').value;
+    generateDetailedPdfReport({
+      state,
+      activeElapsedByDate: timer.getSnapshot().elapsedByDate,
+      rangeType: selected,
+      customStart,
+      customEnd,
+    });
   });
 
   // Settings Form
@@ -1588,13 +1724,16 @@ function setupEventListeners() {
       });
       if (!ok) return;
 
+      const prevAuth = state.authProfile;
       state = result.state;
+      if (!state.authProfile && prevAuth) state.authProfile = prevAuth;
       const saved = saveState(state);
       if (saved.ok) state = saved.state;
       renderSettingsForm();
       loadJournalFormForDate(document.getElementById('journal-date-input').value);
       renderAll(true);
       updateSyncStatusUI();
+      syncAuthUI();
       showToast('Google Sheet backup restored!');
     } finally {
       cloudRestoreBtn.disabled = false;
@@ -1637,12 +1776,15 @@ function setupEventListeners() {
       });
       if (!ok) return;
 
+      const prevAuth = state.authProfile;
       state = parsed.state;
+      if (!state.authProfile && prevAuth) state.authProfile = prevAuth;
       const res = saveState(state);
       if (res.ok) state = res.state;
       renderSettingsForm();
       loadJournalFormForDate(document.getElementById('journal-date-input').value);
       renderAll(true);
+      syncAuthUI();
       showToast('Backup successfully restored!');
     } catch (err) {
       showToast(`Import failed: ${err.message}`);
@@ -1659,12 +1801,14 @@ function setupEventListeners() {
     if (!ok) return;
 
     timer.discard();
+    clearLockSessionFlags();
     state = structuredClone(DEFAULT_STATE);
     saveState(state);
     saveSyncQueue([]);
     renderSettingsForm();
     loadJournalFormForDate(getLocalDateKey());
     renderAll(true);
+    syncAuthUI();
     showToast('All local data cleared.');
   });
 
@@ -1725,6 +1869,7 @@ function initApp() {
   registerServiceWorker();
   setupEventListeners();
   renderAll(true);
+  syncAuthUI();
   performTwoWayBackgroundSync(false);
 }
 

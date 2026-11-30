@@ -39,8 +39,9 @@ function createTimeoutSignal(timeoutMs = 12_000) {
   return controller.signal;
 }
 
-// Payload ko offline syncQueue me add karta hai aur online hone par sync trigger karta hai
+// Payload ko offline syncQueue me add karta hai (fullBackup ke andar authProfile bhi shamil hota hai)
 export function enqueueSyncItem({ type, data, fullBackup }) {
+  const normalizedBackup = normalizeState(fullBackup);
   const queue = loadSyncQueue();
   queue.push({
     queueId: createId('sync'),
@@ -48,7 +49,7 @@ export function enqueueSyncItem({ type, data, fullBackup }) {
     payload: {
       type,
       data,
-      fullBackup: normalizeState(fullBackup),
+      fullBackup: normalizedBackup,
     },
   });
   saveSyncQueue(queue);
@@ -309,12 +310,16 @@ export async function restoreFromGoogleSheet(scriptUrl) {
     const hasKnownKeys =
       rawCandidate &&
       typeof rawCandidate === 'object' &&
-      ['settings', 'sessions', 'runs', 'repsByDate', 'ssbNotes', 'journalByDate', 'bcaSubjects'].some(
+      ['authProfile', 'settings', 'sessions', 'runs', 'repsByDate', 'ssbNotes', 'journalByDate', 'bcaSubjects'].some(
         (k) => k in rawCandidate
       );
 
     if (!hasKnownKeys) {
       return { ok: true, empty: true, state: null };
+    }
+
+    if (payload.authProfile && !rawCandidate.authProfile) {
+      rawCandidate.authProfile = payload.authProfile;
     }
 
     const restoredState = normalizeState(rawCandidate);
