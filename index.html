@@ -1,0 +1,793 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#0f172a">
+  <meta name="description" content="Offline-first tactical productivity, study, coding, and Army physical fitness tracker for CDS aspirants and BCA students.">
+  <title>Dashboard | CDS &amp; BCA Command Center</title>
+  <link rel="manifest" href="./manifest.json">
+  <link rel="icon" type="image/svg+xml" href="./icons/icon.svg">
+  <link rel="apple-touch-icon" href="./icons/icon-192.png">
+  <link rel="stylesheet" href="./css/style.css">
+</head>
+<body>
+  <a href="#main-content" class="skip-link visually-hidden">Skip to main content</a>
+
+  <div class="app-shell">
+    <header class="app-header">
+      <div class="brand">
+        <svg class="brand-icon" aria-hidden="true" viewBox="0 0 64 64" width="32" height="32">
+          <path d="M32 6 L54 14 V31 C54 44 44 54 32 58 C20 54 10 44 10 31 V14 Z" fill="#131f38" stroke="#22c55e" stroke-width="3.5"/>
+          <path d="M32 15 L35 23 H43 L37 28 L39 36 L32 31 L25 36 L27 28 L21 23 H29 Z" fill="#22c55e"/>
+          <path d="M23 41 L18 45 L23 49 M41 41 L46 45 L41 49 M34 40 L30 50" fill="none" stroke="#38bdf8" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+        <div class="brand-text">
+          <span class="brand-title">Command Center</span>
+          <span class="brand-subtitle">CDS Army &bull; BCA 3rd Sem</span>
+        </div>
+      </div>
+
+      <div class="header-badges">
+        <span id="sync-status-pill" class="status-pill" aria-live="polite" title="Google Sheets Sync Status">
+          <span class="status-dot" aria-hidden="true"></span>
+          <span id="sync-status-label">Synced &#10003;</span>
+        </span>
+        <span id="header-streak-badge" class="streak-pill" title="Current Consistency Streak">
+          <span aria-hidden="true">&#128293;</span>
+          <span id="header-streak-count">0d</span>
+        </span>
+      </div>
+    </header>
+
+    <nav class="app-nav" aria-label="Primary">
+      <ul class="nav-list" role="list">
+        <li>
+          <button type="button" class="nav-btn" data-view="dashboard" aria-current="page">
+            <svg class="nav-icon" aria-hidden="true" viewBox="0 0 24 24" width="22" height="22">
+              <path fill="currentColor" d="M3 13h8V3H3v10zm0 8h8v-6H3v6zm10 0h8V11h-8v10zm0-18v6h8V3h-8z"/>
+            </svg>
+            <span>Dashboard</span>
+          </button>
+        </li>
+        <li>
+          <button type="button" class="nav-btn" data-view="cds">
+            <svg class="nav-icon" aria-hidden="true" viewBox="0 0 24 24" width="22" height="22">
+              <path fill="currentColor" d="M12 2L4 5v6.09c0 5.05 3.41 9.76 8 10.91 4.59-1.15 8-5.86 8-10.91V5l-8-3zm0 10.99h6c-.47 3.74-2.85 7.02-6 8.06V13H6V6.3l6-2.25v8.94z"/>
+            </svg>
+            <span>CDS</span>
+          </button>
+        </li>
+        <li>
+          <button type="button" class="nav-btn" data-view="bca">
+            <svg class="nav-icon" aria-hidden="true" viewBox="0 0 24 24" width="22" height="22">
+              <path fill="currentColor" d="M9.4 16.6L4.8 12l4.6-4.6L8 6l-6 6 6 6 1.4-1.4zm5.2 0l4.6-4.6-4.6-4.6L16 6l6 6-6 6-1.4-1.4z"/>
+            </svg>
+            <span>BCA/Code</span>
+          </button>
+        </li>
+        <li>
+          <button type="button" class="nav-btn" data-view="journal">
+            <svg class="nav-icon" aria-hidden="true" viewBox="0 0 24 24" width="22" height="22">
+              <path fill="currentColor" d="M19 3h-4.18C14.4 1.84 13.3 1 12 1s-2.4.84-2.82 2H5c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h14c1.1 0 2-.9 2-2V5c0-1.1-.9-2-2-2zm-7 0c.55 0 1 .45 1 1s-.45 1-1 1-1-.45-1-1 .45-1 1-1zm2 14H7v-2h7v2zm3-4H7v-2h10v2zm0-4H7V7h10v2z"/>
+            </svg>
+            <span>Journal</span>
+          </button>
+        </li>
+        <li>
+          <button type="button" class="nav-btn" data-view="settings">
+            <svg class="nav-icon" aria-hidden="true" viewBox="0 0 24 24" width="22" height="22">
+              <path fill="currentColor" d="M19.14 12.94c.04-.31.06-.63.06-.94s-.02-.63-.06-.94l2.03-1.58a.5.5 0 0 0 .12-.64l-1.92-3.32a.5.5 0 0 0-.61-.22l-2.39.96a7.03 7.03 0 0 0-1.63-.94l-.36-2.54a.49.49 0 0 0-.49-.42h-3.84a.49.49 0 0 0-.49.42l-.36 2.54c-.58.23-1.12.54-1.63.94l-2.39-.96a.5.5 0 0 0-.61.22L2.71 8.84a.49.49 0 0 0 .12.64l2.03 1.58c-.04.31-.06.63-.06.94s.02.63.06.94l-2.03 1.58a.5.5 0 0 0-.12.64l1.92 3.32c.12.22.37.3.61.22l2.39-.96c.5.4 1.05.71 1.63.94l.36 2.54c.05.24.25.42.49.42h3.84c.24 0 .44-.18.49-.42l.36-2.54c.58-.23 1.13-.54 1.63-.94l2.39.96c.24.08.49 0 .61-.22l1.92-3.32a.5.5 0 0 0-.12-.64l-2.03-1.58zM12 15.6A3.6 3.6 0 1 1 12 8.4a3.6 3.6 0 0 1 0 7.2z"/>
+            </svg>
+            <span>Settings</span>
+          </button>
+        </li>
+      </ul>
+    </nav>
+
+    <main id="main-content" class="app-main" tabindex="-1">
+      <div class="view-header">
+        <div>
+          <h1 id="view-heading">Mission Dashboard</h1>
+          <p id="view-date-sub" class="view-date"></p>
+        </div>
+        <button type="button" id="quick-pdf-btn" class="btn btn-outline">
+          <span aria-hidden="true">&#128196;</span>
+          <span>Print PDF</span>
+        </button>
+      </div>
+
+      <!-- Global Persistent Timer Strip (har screen par dikhega jab koi timer active ho) -->
+      <section id="global-timer-bar" class="global-timer-bar" aria-label="Active Session Timer" hidden>
+        <div class="timer-bar-info">
+          <span id="gt-cat-badge" class="cat-badge cat-cds">CDS</span>
+          <div>
+            <strong id="gt-title">English</strong>
+            <span id="gt-tag" class="gt-tag"></span>
+          </div>
+        </div>
+        <div class="timer-bar-clock">
+          <span id="gt-status-dot" class="pulse-dot" aria-hidden="true"></span>
+          <output id="gt-clock" class="tabular-clock">00:00:00</output>
+        </div>
+        <div class="timer-bar-actions">
+          <button type="button" id="gt-toggle-btn" class="btn btn-sm btn-secondary">Pause</button>
+          <button type="button" id="gt-save-btn" class="btn btn-sm btn-primary">Save</button>
+          <button type="button" id="gt-discard-btn" class="btn btn-sm btn-danger-ghost">Discard</button>
+        </div>
+      </section>
+
+      <!-- VIEW 1: DASHBOARD -->
+      <section id="view-dashboard" class="view-panel" aria-labelledby="view-heading">
+        <div class="kpi-grid">
+          <article class="card kpi-card">
+            <h2 class="card-kicker">Daily Target vs Actual</h2>
+            <p class="kpi-main" id="dash-total-actual">0h 0m</p>
+            <p class="kpi-sub" id="dash-total-target">Target: 8h 0m (0%)</p>
+            <div class="linear-bar-track" aria-hidden="true">
+              <div id="dash-overall-bar" class="linear-bar-fill"></div>
+            </div>
+          </article>
+
+          <article class="card kpi-card streak-card">
+            <h2 class="card-kicker">Consistency Streak</h2>
+            <p class="kpi-main">
+              <span aria-hidden="true">&#128293;</span>
+              <span id="dash-streak-current">0 Days</span>
+            </p>
+            <p class="kpi-sub" id="dash-streak-meta">Best: 0 Days &bull; Log 1 session today</p>
+          </article>
+
+          <article class="card kpi-card">
+            <h2 class="card-kicker">Today's Effort Split</h2>
+            <p class="kpi-main" id="dash-split-summary">0% / 0% / 0%</p>
+            <p class="kpi-sub">CDS &bull; BCA/Code &bull; Physical</p>
+            <div class="split-bar-track" aria-hidden="true">
+              <span id="split-seg-cds" class="split-seg bg-cds"></span>
+              <span id="split-seg-bca" class="split-seg bg-bca"></span>
+              <span id="split-seg-phys" class="split-seg bg-phys"></span>
+            </div>
+          </article>
+        </div>
+
+        <!-- Circular Progress Rings -->
+        <section class="card" aria-labelledby="rings-heading">
+          <div class="card-header">
+            <h2 id="rings-heading">Live Category Targets (%)</h2>
+            <span class="badge-muted">Auto-updates live</span>
+          </div>
+          <div class="rings-grid">
+            <div class="ring-item">
+              <div class="ring-wrap">
+                <svg class="ring-svg" viewBox="0 0 120 120" aria-hidden="true">
+                  <circle class="ring-track" cx="60" cy="60" r="50"/>
+                  <circle id="ring-cds" class="ring-progress stroke-cds" cx="60" cy="60" r="50"/>
+                </svg>
+                <span id="ring-cds-pct" class="ring-pct">0%</span>
+              </div>
+              <h3 class="ring-title text-cds">CDS Study</h3>
+              <p id="ring-cds-sub" class="ring-sub">0m / 3h 0m</p>
+            </div>
+
+            <div class="ring-item">
+              <div class="ring-wrap">
+                <svg class="ring-svg" viewBox="0 0 120 120" aria-hidden="true">
+                  <circle class="ring-track" cx="60" cy="60" r="50"/>
+                  <circle id="ring-bca" class="ring-progress stroke-bca" cx="60" cy="60" r="50"/>
+                </svg>
+                <span id="ring-bca-pct" class="ring-pct">0%</span>
+              </div>
+              <h3 class="ring-title text-bca">BCA &amp; Coding</h3>
+              <p id="ring-bca-sub" class="ring-sub">0m / 3h 30m</p>
+            </div>
+
+            <div class="ring-item">
+              <div class="ring-wrap">
+                <svg class="ring-svg" viewBox="0 0 120 120" aria-hidden="true">
+                  <circle class="ring-track" cx="60" cy="60" r="50"/>
+                  <circle id="ring-physical" class="ring-progress stroke-phys" cx="60" cy="60" r="50"/>
+                </svg>
+                <span id="ring-phys-pct" class="ring-pct">0%</span>
+              </div>
+              <h3 class="ring-title text-phys">Army Physical</h3>
+              <p id="ring-phys-sub" class="ring-sub">0m / 1h 30m</p>
+            </div>
+          </div>
+        </section>
+
+        <!-- Charts Grid -->
+        <div class="analytics-grid">
+          <section class="card chart-card" aria-labelledby="weekly-chart-heading">
+            <div class="card-header">
+              <h2 id="weekly-chart-heading">7-Day Performance (Hours)</h2>
+              <div class="legend-inline" aria-hidden="true">
+                <span><i class="legend-dot bg-cds"></i>CDS</span>
+                <span><i class="legend-dot bg-bca"></i>BCA</span>
+                <span><i class="legend-dot bg-phys"></i>Physical</span>
+              </div>
+            </div>
+            <figure class="chart-figure">
+              <canvas id="weekly-chart" role="img" aria-label="Bar chart showing study, coding, and physical hours over the last 7 days."></canvas>
+              <figcaption class="visually-hidden">7-day breakdown of logged hours by category.</figcaption>
+            </figure>
+            <details class="chart-table-details">
+              <summary>View 7-Day Accessible Data Table</summary>
+              <div class="table-scroll">
+                <table class="data-table">
+                  <caption>Last 7 Days Logged Hours</caption>
+                  <thead>
+                    <tr>
+                      <th scope="col">Date</th>
+                      <th scope="col">CDS</th>
+                      <th scope="col">BCA/Code</th>
+                      <th scope="col">Physical</th>
+                      <th scope="col">Total</th>
+                    </tr>
+                  </thead>
+                  <tbody id="weekly-table-body"></tbody>
+                </table>
+              </div>
+            </details>
+          </section>
+
+          <section class="card chart-card" aria-labelledby="donut-chart-heading">
+            <div class="card-header">
+              <h2 id="donut-chart-heading">Today's Distribution</h2>
+            </div>
+            <figure class="chart-figure donut-figure">
+              <canvas id="donut-chart" role="img" aria-label="Donut chart showing today's time split across CDS, BCA, and Physical categories."></canvas>
+            </figure>
+            <ul id="donut-legend" class="donut-legend" role="list"></ul>
+          </section>
+        </div>
+
+        <!-- Recent Sessions -->
+        <section class="card" aria-labelledby="recent-sessions-heading">
+          <div class="card-header">
+            <h2 id="recent-sessions-heading">Recent Sessions Log</h2>
+            <span id="today-sessions-count" class="badge-muted">0 sessions today</span>
+          </div>
+          <ul id="recent-sessions-list" class="log-list" role="list"></ul>
+        </section>
+      </section>
+
+      <!-- VIEW 2: CDS (INDIAN ARMY) -->
+      <section id="view-cds" class="view-panel" hidden aria-labelledby="view-heading">
+        <section class="card" aria-labelledby="cds-written-heading">
+          <div class="card-header">
+            <h2 id="cds-written-heading">CDS Written Exam Timers</h2>
+            <span class="badge-cds">Officer Prep</span>
+          </div>
+          <div class="subject-grid">
+            <!-- English -->
+            <article class="sub-card" data-category="cds" data-sub="English">
+              <div class="sub-card-top">
+                <h3>English</h3>
+                <span class="badge-muted" id="cds-today-english">0m today</span>
+              </div>
+              <div class="tag-row" role="group" aria-label="English focus tags">
+                <button type="button" class="tag-chip is-selected" data-tag="Vocab">Vocab</button>
+                <button type="button" class="tag-chip" data-tag="Grammar">Grammar</button>
+                <button type="button" class="tag-chip" data-tag="Reading">Reading</button>
+              </div>
+              <output class="card-clock tabular-clock" data-clock-for="cds:English">00:00:00</output>
+              <div class="btn-row">
+                <button type="button" class="btn btn-cds js-timer-start" data-category="cds" data-sub="English">Start</button>
+                <button type="button" class="btn btn-secondary js-timer-pause" data-category="cds" data-sub="English" hidden>Pause</button>
+                <button type="button" class="btn btn-outline js-timer-save" data-category="cds" data-sub="English" hidden>Save</button>
+              </div>
+            </article>
+
+            <!-- General Knowledge -->
+            <article class="sub-card" data-category="cds" data-sub="General Knowledge">
+              <div class="sub-card-top">
+                <h3>General Knowledge</h3>
+                <span class="badge-muted" id="cds-today-gk">0m today</span>
+              </div>
+              <div class="tag-row" role="group" aria-label="General Knowledge focus tags">
+                <button type="button" class="tag-chip is-selected" data-tag="Current Affairs">Current Affairs</button>
+                <button type="button" class="tag-chip" data-tag="History">History</button>
+                <button type="button" class="tag-chip" data-tag="Polity">Polity</button>
+                <button type="button" class="tag-chip" data-tag="Geography">Geography</button>
+              </div>
+              <output class="card-clock tabular-clock" data-clock-for="cds:General Knowledge">00:00:00</output>
+              <div class="btn-row">
+                <button type="button" class="btn btn-cds js-timer-start" data-category="cds" data-sub="General Knowledge">Start</button>
+                <button type="button" class="btn btn-secondary js-timer-pause" data-category="cds" data-sub="General Knowledge" hidden>Pause</button>
+                <button type="button" class="btn btn-outline js-timer-save" data-category="cds" data-sub="General Knowledge" hidden>Save</button>
+              </div>
+            </article>
+
+            <!-- Elementary Mathematics -->
+            <article class="sub-card" data-category="cds" data-sub="Elementary Maths">
+              <div class="sub-card-top">
+                <h3>Elementary Maths</h3>
+                <span class="badge-muted" id="cds-today-maths">0m today</span>
+              </div>
+              <div class="tag-row" role="group" aria-label="Maths focus tags">
+                <button type="button" class="tag-chip is-selected" data-tag="Arithmetic">Arithmetic</button>
+                <button type="button" class="tag-chip" data-tag="Algebra">Algebra</button>
+                <button type="button" class="tag-chip" data-tag="Trigonometry">Trigonometry</button>
+                <button type="button" class="tag-chip" data-tag="Geometry">Geometry</button>
+              </div>
+              <output class="card-clock tabular-clock" data-clock-for="cds:Elementary Maths">00:00:00</output>
+              <div class="btn-row">
+                <button type="button" class="btn btn-cds js-timer-start" data-category="cds" data-sub="Elementary Maths">Start</button>
+                <button type="button" class="btn btn-secondary js-timer-pause" data-category="cds" data-sub="Elementary Maths" hidden>Pause</button>
+                <button type="button" class="btn btn-outline js-timer-save" data-category="cds" data-sub="Elementary Maths" hidden>Save</button>
+              </div>
+            </article>
+          </div>
+        </section>
+
+        <!-- Physical Fitness Tracker -->
+        <div class="two-col-grid">
+          <section class="card" aria-labelledby="running-heading">
+            <div class="card-header">
+              <h2 id="running-heading">Army Running Stopwatch</h2>
+              <span class="badge-phys" id="phys-today-running">0m today</span>
+            </div>
+
+            <div class="distance-picker" role="group" aria-label="Run distance presets">
+              <button type="button" class="tag-chip is-selected" data-dist="1.6">1.6 KM</button>
+              <button type="button" class="tag-chip" data-dist="5">5 KM</button>
+              <button type="button" class="tag-chip" data-dist="custom">Custom</button>
+            </div>
+
+            <div class="field-inline" id="custom-dist-wrap" hidden>
+              <label for="run-distance-input">Distance (KM)</label>
+              <input type="text" id="run-distance-input" inputmode="decimal" value="1.6" maxlength="6">
+            </div>
+
+            <div class="stopwatch-display">
+              <output class="hero-clock tabular-clock" data-clock-for="physical:Running">00:00:00</output>
+              <span id="run-target-label" class="badge-muted">Target: 1.6 KM</span>
+            </div>
+
+            <div class="btn-row">
+              <button type="button" id="run-start-btn" class="btn btn-phys">Start Run</button>
+              <button type="button" id="run-pause-btn" class="btn btn-secondary" hidden>Pause</button>
+              <button type="button" id="run-lap-btn" class="btn btn-outline" hidden>Record Lap</button>
+              <button type="button" id="run-save-btn" class="btn btn-primary" hidden>Save Run</button>
+            </div>
+
+            <div id="run-laps-container" class="laps-wrap" hidden>
+              <h3>Recorded Laps</h3>
+              <div class="table-scroll">
+                <table class="data-table">
+                  <caption>Current Run Laps</caption>
+                  <thead>
+                    <tr>
+                      <th scope="col">Lap</th>
+                      <th scope="col">Split</th>
+                      <th scope="col">Total</th>
+                    </tr>
+                  </thead>
+                  <tbody id="run-laps-body"></tbody>
+                </table>
+              </div>
+            </div>
+
+            <div class="sub-section">
+              <h3>Recent Runs</h3>
+              <ul id="recent-runs-list" class="log-list" role="list"></ul>
+            </div>
+          </section>
+
+          <section class="card" aria-labelledby="reps-heading">
+            <div class="card-header">
+              <h2 id="reps-heading">Daily Physical Reps Counter</h2>
+              <span class="badge-phys">Today</span>
+            </div>
+
+            <div class="reps-stack">
+              <div class="rep-row" data-rep="pushups">
+                <div class="rep-meta">
+                  <strong>Pushups</strong>
+                  <span id="rep-pushups-val" class="rep-count">0 / 50</span>
+                </div>
+                <div class="linear-bar-track" aria-hidden="true">
+                  <div id="rep-pushups-bar" class="linear-bar-fill bg-phys"></div>
+                </div>
+                <div class="rep-btns">
+                  <button type="button" class="btn btn-sm btn-outline js-rep-btn" data-type="pushups" data-delta="-1" aria-label="Subtract 1 pushup">-1</button>
+                  <button type="button" class="btn btn-sm btn-secondary js-rep-btn" data-type="pushups" data-delta="1" aria-label="Add 1 pushup">+1</button>
+                  <button type="button" class="btn btn-sm btn-secondary js-rep-btn" data-type="pushups" data-delta="5" aria-label="Add 5 pushups">+5</button>
+                  <button type="button" class="btn btn-sm btn-phys js-rep-btn" data-type="pushups" data-delta="10" aria-label="Add 10 pushups">+10</button>
+                </div>
+              </div>
+
+              <div class="rep-row" data-rep="pullups">
+                <div class="rep-meta">
+                  <strong>Pull-ups / Chin-ups</strong>
+                  <span id="rep-pullups-val" class="rep-count">0 / 15</span>
+                </div>
+                <div class="linear-bar-track" aria-hidden="true">
+                  <div id="rep-pullups-bar" class="linear-bar-fill bg-phys"></div>
+                </div>
+                <div class="rep-btns">
+                  <button type="button" class="btn btn-sm btn-outline js-rep-btn" data-type="pullups" data-delta="-1" aria-label="Subtract 1 pull-up">-1</button>
+                  <button type="button" class="btn btn-sm btn-secondary js-rep-btn" data-type="pullups" data-delta="1" aria-label="Add 1 pull-up">+1</button>
+                  <button type="button" class="btn btn-sm btn-secondary js-rep-btn" data-type="pullups" data-delta="5" aria-label="Add 5 pull-ups">+5</button>
+                  <button type="button" class="btn btn-sm btn-phys js-rep-btn" data-type="pullups" data-delta="10" aria-label="Add 10 pull-ups">+10</button>
+                </div>
+              </div>
+
+              <div class="rep-row" data-rep="situps">
+                <div class="rep-meta">
+                  <strong>Situps</strong>
+                  <span id="rep-situps-val" class="rep-count">0 / 50</span>
+                </div>
+                <div class="linear-bar-track" aria-hidden="true">
+                  <div id="rep-situps-bar" class="linear-bar-fill bg-phys"></div>
+                </div>
+                <div class="rep-btns">
+                  <button type="button" class="btn btn-sm btn-outline js-rep-btn" data-type="situps" data-delta="-1" aria-label="Subtract 1 situp">-1</button>
+                  <button type="button" class="btn btn-sm btn-secondary js-rep-btn" data-type="situps" data-delta="1" aria-label="Add 1 situp">+1</button>
+                  <button type="button" class="btn btn-sm btn-secondary js-rep-btn" data-type="situps" data-delta="5" aria-label="Add 5 situps">+5</button>
+                  <button type="button" class="btn btn-sm btn-phys js-rep-btn" data-type="situps" data-delta="10" aria-label="Add 10 situps">+10</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="btn-row">
+              <button type="button" id="save-reps-btn" class="btn btn-phys">Save Reps &amp; Sync</button>
+            </div>
+          </section>
+        </div>
+
+        <!-- SSB Prep Notes -->
+        <section class="card" aria-labelledby="ssb-notes-heading">
+          <div class="card-header">
+            <h2 id="ssb-notes-heading">SSB Prep &amp; Current Affairs Quick Notes</h2>
+            <span class="badge-cds">GD / Lecturette</span>
+          </div>
+          <form id="ssb-note-form" class="stacked-form" aria-labelledby="ssb-notes-heading">
+            <div class="form-row-inline">
+              <div class="field">
+                <label for="ssb-tag-select">Category</label>
+                <select id="ssb-tag-select" name="tag">
+                  <option value="News Analysis">News Analysis</option>
+                  <option value="GD Topic">GD Topic</option>
+                  <option value="Lecturette">Lecturette</option>
+                  <option value="WAT / SRT">WAT / SRT</option>
+                </select>
+              </div>
+            </div>
+            <div class="field">
+              <label for="ssb-note-text">Key Points / Analysis</label>
+              <textarea id="ssb-note-text" name="text" rows="3" required placeholder="E.g., Indo-Pacific naval exercise notes, GD points on AI in Defence..."></textarea>
+            </div>
+            <div>
+              <button type="submit" class="btn btn-cds">Save SSB Note</button>
+            </div>
+          </form>
+          <ul id="ssb-notes-list" class="log-list" role="list"></ul>
+        </section>
+      </section>
+
+      <!-- VIEW 3: BCA 3RD SEM & CODING -->
+      <section id="view-bca" class="view-panel" hidden aria-labelledby="view-heading">
+        <div class="subject-grid">
+          <!-- Coding Practical -->
+          <article class="card sub-card" data-category="bca" data-sub="Coding Practical">
+            <div class="sub-card-top">
+              <h2>Coding Practical</h2>
+              <span class="badge-bca" id="bca-today-coding">0m today</span>
+            </div>
+            <div class="tag-row" role="group" aria-label="Coding language tags">
+              <button type="button" class="tag-chip is-selected" data-tag="C">C</button>
+              <button type="button" class="tag-chip" data-tag="Python">Python</button>
+              <button type="button" class="tag-chip" data-tag="HTML/CSS/JS">HTML/CSS/JS</button>
+              <button type="button" class="tag-chip" data-tag="DSA">DSA</button>
+            </div>
+            <div class="field">
+              <label for="coding-topic-input">Topic / Problem (Optional)</label>
+              <input type="text" id="coding-topic-input" maxlength="100" placeholder="E.g., Linked List reversal, Python file I/O">
+            </div>
+            <output class="card-clock tabular-clock" data-clock-for="bca:Coding Practical">00:00:00</output>
+            <div class="btn-row">
+              <button type="button" class="btn btn-bca js-timer-start" data-category="bca" data-sub="Coding Practical">Start</button>
+              <button type="button" class="btn btn-secondary js-timer-pause" data-category="bca" data-sub="Coding Practical" hidden>Pause</button>
+              <button type="button" class="btn btn-outline js-timer-save" data-category="bca" data-sub="Coding Practical" hidden>Save</button>
+            </div>
+          </article>
+
+          <!-- BCA 3rd Sem Theory -->
+          <article class="card sub-card" data-category="bca" data-sub="BCA Theory">
+            <div class="sub-card-top">
+              <h2>BCA 3rd Sem Theory</h2>
+              <span class="badge-bca" id="bca-today-theory">0m today</span>
+            </div>
+            <div class="field">
+              <label for="bca-subject-select">Select Subject</label>
+              <select id="bca-subject-select"></select>
+            </div>
+            <output class="card-clock tabular-clock" data-clock-for="bca:BCA Theory">00:00:00</output>
+            <div class="btn-row">
+              <button type="button" class="btn btn-bca js-timer-start" data-category="bca" data-sub="BCA Theory">Start</button>
+              <button type="button" class="btn btn-secondary js-timer-pause" data-category="bca" data-sub="BCA Theory" hidden>Pause</button>
+              <button type="button" class="btn btn-outline js-timer-save" data-category="bca" data-sub="BCA Theory" hidden>Save</button>
+            </div>
+
+            <details class="manage-subjects-details">
+              <summary>Manage BCA Subjects</summary>
+              <form id="add-subject-form" class="inline-add-form">
+                <label for="new-subject-input" class="visually-hidden">New Subject Name</label>
+                <input type="text" id="new-subject-input" maxlength="50" required placeholder="Add subject (e.g. Python)">
+                <button type="submit" class="btn btn-sm btn-secondary">Add</button>
+              </form>
+              <ul id="bca-subjects-list" class="chip-manage-list" role="list"></ul>
+            </details>
+          </article>
+
+          <!-- Project Work -->
+          <article class="card sub-card" data-category="bca" data-sub="Project Work">
+            <div class="sub-card-top">
+              <h2>Project Work</h2>
+              <span class="badge-bca" id="bca-today-project">0m today</span>
+            </div>
+            <div class="field">
+              <label for="project-name-input">Project Name</label>
+              <input type="text" id="project-name-input" maxlength="80" value="College / Personal Project" placeholder="E.g., Student Portal, CLI Tool">
+            </div>
+            <output class="card-clock tabular-clock" data-clock-for="bca:Project Work">00:00:00</output>
+            <div class="btn-row">
+              <button type="button" class="btn btn-bca js-timer-start" data-category="bca" data-sub="Project Work">Start</button>
+              <button type="button" class="btn btn-secondary js-timer-pause" data-category="bca" data-sub="Project Work" hidden>Pause</button>
+              <button type="button" class="btn btn-outline js-timer-save" data-category="bca" data-sub="Project Work" hidden>Save</button>
+            </div>
+          </article>
+        </div>
+
+        <section class="card" aria-labelledby="bca-logs-heading">
+          <div class="card-header">
+            <h2 id="bca-logs-heading">Recent BCA &amp; Coding Sessions</h2>
+          </div>
+          <ul id="bca-sessions-list" class="log-list" role="list"></ul>
+        </section>
+      </section>
+
+      <!-- VIEW 4: DAILY JOURNAL & PDF REPORT -->
+      <section id="view-journal" class="view-panel" hidden aria-labelledby="view-heading">
+        <div class="two-col-grid">
+          <section class="card" aria-labelledby="diary-heading">
+            <div class="card-header">
+              <h2 id="diary-heading">Daily Mission Diary</h2>
+              <span id="journal-save-status" class="badge-muted">Ready</span>
+            </div>
+
+            <form id="journal-form" class="stacked-form" aria-labelledby="diary-heading">
+              <div class="field">
+                <label for="journal-date-input">Select Date</label>
+                <input type="date" id="journal-date-input" name="date" required>
+              </div>
+              <div class="field">
+                <label for="journal-topics">CDS &amp; BCA Topics Covered</label>
+                <input type="text" id="journal-topics" name="topics" maxlength="400" placeholder="E.g., Trigonometry Ch.2, DBMS 3NF, 1.6km run">
+              </div>
+              <div class="field">
+                <label for="journal-coding">Coding &amp; Practical Progress</label>
+                <input type="text" id="journal-coding" name="codingProgress" maxlength="400" placeholder="E.g., Solved 4 array problems in C &amp; Python">
+              </div>
+              <div class="field">
+                <label for="journal-summary">Daily Summary &amp; Reflection</label>
+                <textarea id="journal-summary" name="summary" rows="5" placeholder="Aaj din bhar me kya seekha, energy level kaisa raha, kaha time bacha sakte hain..."></textarea>
+              </div>
+              <div class="field">
+                <label for="journal-tomorrow">Tomorrow's Top Target</label>
+                <input type="text" id="journal-tomorrow" name="tomorrowGoal" maxlength="300" placeholder="E.g., Mock test + 5km endurance run">
+              </div>
+              <div class="btn-row">
+                <button type="submit" class="btn btn-primary">Save Daily Journal</button>
+              </div>
+            </form>
+          </section>
+
+          <div class="stack-col">
+            <section class="card" aria-labelledby="pdf-export-heading">
+              <div class="card-header">
+                <h2 id="pdf-export-heading">1-Click PDF Report Generator</h2>
+                <span class="badge-cds">100% Offline</span>
+              </div>
+              <p class="muted-copy">
+                CDS hours, BCA/Coding hours, running logs, physical reps, SSB notes aur daily diary ko clean printable PDF me export karein.
+              </p>
+              <form id="pdf-report-form" class="stacked-form" aria-labelledby="pdf-export-heading">
+                <fieldset class="radio-group">
+                  <legend>Report Time Range</legend>
+                  <label class="radio-option">
+                    <input type="radio" name="reportRange" value="7" checked>
+                    <span>Weekly (Last 7 Days)</span>
+                  </label>
+                  <label class="radio-option">
+                    <input type="radio" name="reportRange" value="30">
+                    <span>Monthly (Last 30 Days)</span>
+                  </label>
+                  <label class="radio-option">
+                    <input type="radio" name="reportRange" value="custom">
+                    <span>Custom Date Range</span>
+                  </label>
+                </fieldset>
+
+                <div id="custom-report-dates" class="two-col-compact" hidden>
+                  <div class="field">
+                    <label for="report-start-date">From</label>
+                    <input type="date" id="report-start-date">
+                  </div>
+                  <div class="field">
+                    <label for="report-end-date">To</label>
+                    <input type="date" id="report-end-date">
+                  </div>
+                </div>
+
+                <div class="btn-row">
+                  <button type="submit" class="btn btn-primary">Generate PDF Report</button>
+                </div>
+              </form>
+            </section>
+
+            <section class="card" aria-labelledby="journal-history-heading">
+              <div class="card-header">
+                <h2 id="journal-history-heading">Saved Diary Entries</h2>
+              </div>
+              <ul id="journal-history-list" class="log-list" role="list"></ul>
+            </section>
+          </div>
+        </div>
+      </section>
+
+      <!-- VIEW 5: SETTINGS & BACKUP -->
+      <section id="view-settings" class="view-panel" hidden aria-labelledby="view-heading">
+        <div class="two-col-grid">
+          <section class="card" aria-labelledby="targets-heading">
+            <div class="card-header">
+              <h2 id="targets-heading">Daily Goal Targets</h2>
+            </div>
+            <form id="settings-form" class="stacked-form" aria-labelledby="targets-heading">
+              <div class="two-col-compact">
+                <div class="field">
+                  <label for="set-cds-hrs">CDS Study Target (hrs)</label>
+                  <input type="number" id="set-cds-hrs" step="0.5" min="0" max="16" required>
+                </div>
+                <div class="field">
+                  <label for="set-bca-hrs">BCA &amp; Coding Target (hrs)</label>
+                  <input type="number" id="set-bca-hrs" step="0.5" min="0" max="16" required>
+                </div>
+                <div class="field">
+                  <label for="set-phys-hrs">Army Physical Target (hrs)</label>
+                  <input type="number" id="set-phys-hrs" step="0.25" min="0" max="10" required>
+                </div>
+                <div class="field">
+                  <label for="set-streak-rule">Streak Condition</label>
+                  <select id="set-streak-rule">
+                    <option value="any_session">Any 1 logged session / run</option>
+                    <option value="min_minutes">Hit minimum daily minutes</option>
+                  </select>
+                </div>
+              </div>
+
+              <div class="field" id="streak-min-wrap" hidden>
+                <label for="set-streak-min">Minimum Daily Minutes for Streak</label>
+                <input type="number" id="set-streak-min" min="5" max="720" step="5">
+              </div>
+
+              <div class="three-col-compact">
+                <div class="field">
+                  <label for="set-pushup-target">Pushups Goal</label>
+                  <input type="number" id="set-pushup-target" min="1" max="1000" required>
+                </div>
+                <div class="field">
+                  <label for="set-pullup-target">Pull-ups Goal</label>
+                  <input type="number" id="set-pullup-target" min="1" max="500" required>
+                </div>
+                <div class="field">
+                  <label for="set-situp-target">Situps Goal</label>
+                  <input type="number" id="set-situp-target" min="1" max="1000" required>
+                </div>
+              </div>
+
+              <div>
+                <button type="submit" class="btn btn-primary">Save Settings</button>
+              </div>
+            </form>
+          </section>
+
+          <div class="stack-col">
+            <section class="card" aria-labelledby="cloud-sync-heading">
+              <div class="card-header">
+                <h2 id="cloud-sync-heading">Google Sheets Auto-Sync</h2>
+                <span id="settings-sync-badge" class="badge-muted">Checking...</span>
+              </div>
+              <p class="muted-copy">
+                Offline logs local queue me save hote hain aur internet reconnect hote hi aapke Google Sheet me auto-sync ho jaate hain.
+              </p>
+              <form id="script-url-form" class="stacked-form" aria-labelledby="cloud-sync-heading">
+                <div class="field">
+                  <label for="set-script-url">Google Apps Script Web App URL</label>
+                  <input type="text" id="set-script-url" name="scriptUrl" inputmode="url" autocorrect="off" autocapitalize="none" spellcheck="false" required>
+                </div>
+                <div class="btn-row">
+                  <button type="submit" class="btn btn-primary">Save URL</button>
+                  <button type="button" id="test-sync-btn" class="btn btn-secondary">Test Connection</button>
+                  <button type="button" id="sync-now-btn" class="btn btn-cds">Sync Now</button>
+                </div>
+              </form>
+              <div class="sub-section">
+                <p id="sync-queue-info" class="muted-copy">Pending sync queue: 0 items</p>
+                <div class="btn-row">
+                  <button type="button" id="cloud-restore-btn" class="btn btn-outline">Restore from Google Sheet</button>
+                </div>
+              </div>
+            </section>
+
+            <section class="card" aria-labelledby="backup-heading">
+              <div class="card-header">
+                <h2 id="backup-heading">Manual Backup &amp; Restore (JSON)</h2>
+              </div>
+              <p class="muted-copy">
+                Phone switch karne ya browser clear karne se pehle apne saare logs, runs aur diary ka JSON backup export karein.
+              </p>
+              <div class="btn-row">
+                <button type="button" id="export-backup-btn" class="btn btn-secondary">Export JSON</button>
+                <label class="btn btn-outline file-btn" for="import-backup-input">Import JSON</label>
+                <input type="file" id="import-backup-input" accept=".json,application/json" class="visually-hidden">
+              </div>
+            </section>
+
+            <section class="card" aria-labelledby="pwa-status-heading">
+              <div class="card-header">
+                <h2 id="pwa-status-heading">Offline App &amp; Install Status</h2>
+              </div>
+              <p id="sw-status-text" class="muted-copy">Checking offline cache status...</p>
+              <div class="btn-row">
+                <button type="button" id="install-pwa-btn" class="btn btn-cds" hidden>Install App on Device</button>
+              </div>
+            </section>
+
+            <section class="card danger-card" aria-labelledby="danger-heading">
+              <div class="card-header">
+                <h2 id="danger-heading">Reset All Local Data</h2>
+              </div>
+              <p class="muted-copy">Isse aapke device me save saare sessions, runs, notes aur journal delete ho jayenge.</p>
+              <div>
+                <button type="button" id="reset-all-btn" class="btn btn-danger">Reset All Data</button>
+              </div>
+            </section>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Native Modal Dialogs -->
+  <dialog id="switch-timer-dialog" closedby="any" aria-labelledby="switch-dialog-title">
+    <h1 id="switch-dialog-title" class="dialog-title">Active Timer Running</h1>
+    <p id="switch-dialog-desc" class="dialog-desc"></p>
+    <form method="dialog" class="dialog-actions">
+      <button value="cancel" class="btn btn-outline" autofocus>Keep Current</button>
+      <button value="discard" class="btn btn-danger-ghost">Discard &amp; Switch</button>
+      <button value="save" class="btn btn-primary">Save Current &amp; Start New</button>
+    </form>
+  </dialog>
+
+  <dialog id="confirm-dialog" closedby="any" aria-labelledby="confirm-dialog-title">
+    <h1 id="confirm-dialog-title" class="dialog-title">Confirm Action</h1>
+    <p id="confirm-dialog-desc" class="dialog-desc"></p>
+    <form method="dialog" class="dialog-actions">
+      <button value="cancel" class="btn btn-outline" autofocus>Cancel</button>
+      <button value="confirm" id="confirm-dialog-ok" class="btn btn-danger">Confirm</button>
+    </form>
+  </dialog>
+
+  <!-- Accessible Toast Region -->
+  <div id="toast-region" class="toast-region" role="region" aria-label="Notifications"></div>
+  <div id="sr-live" class="visually-hidden" aria-live="polite"></div>
+
+  <!-- Dedicated Printable PDF Report Layout -->
+  <section id="print-report" class="print-only" aria-label="Printable Progress Report"></section>
+
+  <script type="module" src="./js/app.js"></script>
+</body>
+</html>
