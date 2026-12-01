@@ -1,14 +1,21 @@
-// Auth module: 100% offline Username/Password lock, SHA-256 hashing aur 4-digit PIN recovery manage karta hai
+// Auth module: Multi-user 100% offline Username/Password lock, SHA-256 hashing aur 4-digit PIN recovery manage karta hai
 
 import {
+  ACTIVE_USER_KEY,
   AUTH_PROFILE_KEY,
+  USERS_LIST_KEY,
+  createId,
+  mergeUsersLists,
   normalizeAuthProfile,
-  readAuthProfileFromStorage,
+  normalizeUsersList,
+  readActiveUserFromStorage,
+  readUsersListFromStorage,
   removeAuthProfileFromStorage,
   writeAuthProfileToStorage,
+  writeUsersListToStorage,
 } from './storage.js';
 
-export { AUTH_PROFILE_KEY };
+export { ACTIVE_USER_KEY, AUTH_PROFILE_KEY, USERS_LIST_KEY };
 
 const LEGACY_SESSION_UNLOCK_KEY = 'cds_bca_session_unlocked_v1';
 const PERSIST_UNLOCK_KEY = 'cds_bca_persist_unlocked_v1';
@@ -137,15 +144,46 @@ export async function hashSecret(secret, salt) {
   return sha256Hex(`${salt}:${String(secret)}`);
 }
 
-// Dedicated localStorage key me authProfile read/save/verify karta hai
+// Multi-user localStorage read/save/verify helpers
+export function loadUsersList() {
+  return readUsersListFromStorage();
+}
+
+export function saveUsersList(usersList) {
+  const res = writeUsersListToStorage(usersList);
+  if (!res.ok) {
+    throw new Error(res.error || 'Users list localStorage me verify nahi ho saki.');
+  }
+  return res.users;
+}
+
+export function findUserByUsername(usersList, username) {
+  const q = String(username || '').trim().toLowerCase();
+  if (!q) return null;
+  const list = normalizeUsersList(usersList);
+  return list.find((u) => u.username.trim().toLowerCase() === q) || null;
+}
+
+export function loadActiveUser() {
+  return readActiveUserFromStorage();
+}
+
 export function loadOfflineAuthProfile() {
-  return readAuthProfileFromStorage();
+  return readActiveUserFromStorage();
 }
 
 export function persistOfflineAuthProfile(profile) {
-  const res = writeAuthProfileToStorage(profile);
+  const clean = normalizeAuthProfile(profile);
+  if (!clean) {
+    throw new Error('Invalid auth profile data.');
+  }
+  const existingUsers = readUsersListFromStorage();
+  const merged = mergeUsersLists(existingUsers, [clean]);
+  saveUsersList(merged);
+
+  const res = writeAuthProfileToStorage(clean);
   if (!res.ok) {
-    throw new Error(res.error || 'Offline profile localStorage me verify nahi ho saki.');
+    throw new Error(res.error || 'Active user localStorage me verify nahi ho saka.');
   }
   return res.profile;
 }
@@ -154,10 +192,10 @@ export function clearOfflineAuthProfile() {
   return removeAuthProfileFromStorage();
 }
 
-// Naya offline authProfile object banata hai (hashed password + hashed 4-digit PIN ke saath)
+// Naya offline user profile object banata hai (exact capitalization display + unique ID ke saath)
 export async function createAuthProfile({ displayName, username, password, recoveryPin, autoLockOnOpen = true }) {
-  const cleanName = String(displayName || '').trim().slice(0, 60);
-  const cleanUser = String(username || '').trim().slice(0, 40);
+  const cleanName = String(displayName || '').trim().slice(0, 80);
+  const cleanUser = String(username || '').trim().slice(0, 60);
   const cleanPin = String(recoveryPin || '').trim();
 
   if (!cleanName || !cleanUser) {
@@ -177,6 +215,7 @@ export async function createAuthProfile({ displayName, username, password, recov
   const autoLock = Boolean(autoLockOnOpen);
 
   return {
+    id: createId('usr'),
     displayName: cleanName,
     username: cleanUser,
     salt,
@@ -189,13 +228,41 @@ export async function createAuthProfile({ displayName, username, password, recov
   };
 }
 
-// Profile create karke turant dedicated localStorage key me save aur verify karta hai
-export async function createAndPersistAuthProfile(input) {
-  const profile = await createAuthProfile(input);
-  return persistOfflineAuthProfile(profile);
+// Multi-user registration: duplicate lowercase check karke cds_bca_users_list aur cds_bca_active_user me save + verify karta hai
+export async function registerUserOffline({ displayName, username, password, recoveryPin, autoLock = true }) {
+  const cleanUser = String(username || '').trim();
+  const currentUsers = loadUsersList();
+  if (findUserByUsername(currentUsers, cleanUser)) {
+    throw new Error(`Username "${cleanUser}" pehle se registered hai. Login tab se sign in karein ya naya username chunein.`);
+  }
+
+  const newUser = await createAuthProfile({
+    displayName,
+    username: cleanUser,
+    password,
+    recoveryPin,
+    autoLockOnOpen: autoLock,
+  });
+
+  const nextUsers = [...currentUsers, newUser];
+  const savedUsers = saveUsersList(nextUsers);
+  const verifiedActive = writeAuthProfileToStorage(newUser);
+  if (!verifiedActive.ok) {
+    throw new Error(verifiedActive.error || 'Active user save verify nahi hua.');
+  }
+  return {
+    user: verifiedActive.profile,
+    usersList: savedUsers,
+  };
 }
 
-// Login ke waqt username aur hashed password verify karta hai
+// Legacy single-profile wrapper jo multi-user list aur active user dono update karta hai
+export async function createAndPersistAuthProfile(input) {
+  const { user } = await registerUserOffline(input);
+  return user;
+}
+
+// Single user credentials check
 export async function verifyCredentials(authProfile, username, password) {
   if (!authProfile || !authProfile.username || !authProfile.passwordHash) {
     return false;
@@ -209,7 +276,26 @@ export async function verifyCredentials(authProfile, username, password) {
   return candidateHash === authProfile.passwordHash;
 }
 
-// Forgot password ke waqt 4-digit Recovery PIN verify karke naya password hash set karta hai
+// Multi-user login: saved users list me case-insensitive username dhoondh kar password verify karta hai
+export async function authenticateUser(usersList, username, password) {
+  const users = normalizeUsersList(usersList);
+  const effectiveList = users.length > 0 ? users : loadUsersList();
+  if (effectiveList.length === 0) {
+    return { ok: false, error: 'Abhi koi saved user nahi hai. Pehle Create New User karein.' };
+  }
+  const matched = findUserByUsername(effectiveList, username);
+  if (!matched) {
+    return { ok: false, error: 'Ye username is device par registered nahi hai.' };
+  }
+  const candidateHash = await hashSecret(password, matched.salt || '');
+  if (candidateHash !== matched.passwordHash) {
+    return { ok: false, error: 'Password galat hai.' };
+  }
+  const savedActive = writeAuthProfileToStorage(matched);
+  return { ok: true, user: savedActive.ok ? savedActive.profile : matched };
+}
+
+// Forgot password: kisi bhi saved user ka password uske 4-digit Recovery PIN se offline reset karta hai
 export async function resetPasswordWithPin(authProfile, pinInput, newPassword) {
   if (!authProfile || !authProfile.pinHash) {
     return { ok: false, error: 'Koi offline profile nahi mili.' };
@@ -243,7 +329,28 @@ export async function resetPasswordWithPin(authProfile, pinInput, newPassword) {
   };
 }
 
-// Settings se Display Name, Username ya Password update karta hai
+export async function resetUserPasswordWithPin(usersList, targetUsername, pinInput, newPassword) {
+  const effectiveUsers = normalizeUsersList(usersList);
+  const list = effectiveUsers.length > 0 ? effectiveUsers : loadUsersList();
+  const target = findUserByUsername(list, targetUsername) || loadActiveUser() || list[0];
+  if (!target) {
+    return { ok: false, error: 'Reset karne ke liye koi saved user nahi mila.' };
+  }
+  const res = await resetPasswordWithPin(target, pinInput, newPassword);
+  if (!res.ok) return res;
+
+  const updatedUsers = list.map((u) =>
+    u.username.toLowerCase() === res.profile.username.toLowerCase() ? res.profile : u
+  );
+  const savedUsers = saveUsersList(updatedUsers);
+  const currentActive = loadActiveUser();
+  if (currentActive && currentActive.username.toLowerCase() === res.profile.username.toLowerCase()) {
+    writeAuthProfileToStorage(res.profile);
+  }
+  return { ok: true, profile: res.profile, usersList: savedUsers };
+}
+
+// Settings se active user ka Display Name, Username ya Password update karta hai (duplicate check ke saath)
 export async function updateSecurityProfile(authProfile, { displayName, username, currentPassword, newPassword }) {
   if (!authProfile) {
     return { ok: false, error: 'Profile maujood nahi hai.' };
@@ -253,10 +360,20 @@ export async function updateSecurityProfile(authProfile, { displayName, username
     return { ok: false, error: 'Current password galat hai.' };
   }
 
-  const cleanName = String(displayName || '').trim().slice(0, 60);
-  const cleanUser = String(username || '').trim().slice(0, 40);
+  const cleanName = String(displayName || '').trim().slice(0, 80);
+  const cleanUser = String(username || '').trim().slice(0, 60);
   if (!cleanName || !cleanUser) {
     return { ok: false, error: 'Display Name aur Username khali nahi ho sakte.' };
+  }
+
+  const existingUsers = loadUsersList();
+  const collidingUser = existingUsers.find(
+    (u) =>
+      u.username.toLowerCase() === cleanUser.toLowerCase() &&
+      u.username.toLowerCase() !== authProfile.username.toLowerCase()
+  );
+  if (collidingUser) {
+    return { ok: false, error: `Username "${cleanUser}" kisi aur local account ke paas pehle se hai.` };
   }
 
   let updatedHash = authProfile.passwordHash;
@@ -267,15 +384,26 @@ export async function updateSecurityProfile(authProfile, { displayName, username
     updatedHash = await hashSecret(newPassword, authProfile.salt || '');
   }
 
+  const updatedProfile = {
+    ...authProfile,
+    displayName: cleanName,
+    username: cleanUser,
+    passwordHash: updatedHash,
+    updatedAt: Date.now(),
+  };
+
+  const nextUsers = existingUsers.length > 0
+    ? existingUsers.map((u) =>
+        u.username.toLowerCase() === authProfile.username.toLowerCase() ? updatedProfile : u
+      )
+    : [updatedProfile];
+  const savedUsers = saveUsersList(nextUsers);
+  writeAuthProfileToStorage(updatedProfile);
+
   return {
     ok: true,
-    profile: {
-      ...authProfile,
-      displayName: cleanName,
-      username: cleanUser,
-      passwordHash: updatedHash,
-      updatedAt: Date.now(),
-    },
+    profile: updatedProfile,
+    usersList: savedUsers,
   };
 }
 
@@ -317,21 +445,22 @@ export function clearLockSessionFlags() {
   }
 }
 
-export function isAppLocked(authProfile) {
-  const profile = normalizeAuthProfile(authProfile) || loadOfflineAuthProfile();
-  if (!profile) return true; // First-time setup screen dikhana zaroori hai
-  const autoLockEnabled = profile.autoLockOnOpen !== false && profile.autoLock !== false;
+export function isAppLocked(authProfile, usersList = null) {
+  const users = Array.isArray(usersList) && usersList.length > 0 ? usersList : loadUsersList();
+  const profile = normalizeAuthProfile(authProfile) || loadActiveUser() || (users.length === 1 ? users[0] : null);
+  if (users.length === 0 && !profile) return true; // First-time setup screen dikhana zaroori hai
   try {
     if (localStorage.getItem(MANUAL_LOCK_KEY) === '1') return true;
-    if (memorySessionUnlocked) return false;
-    if (!autoLockEnabled && localStorage.getItem(PERSIST_UNLOCK_KEY) === '1') {
+    if (memorySessionUnlocked && profile) return false;
+    const autoLockEnabled = !profile || (profile.autoLockOnOpen !== false && profile.autoLock !== false);
+    if (profile && !autoLockEnabled && localStorage.getItem(PERSIST_UNLOCK_KEY) === '1') {
       return false;
     }
-    if (!autoLockEnabled) {
+    if (profile && !autoLockEnabled) {
       return false;
     }
   } catch {
-    return !memorySessionUnlocked;
+    return !(memorySessionUnlocked && profile);
   }
   return true;
 }

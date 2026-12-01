@@ -11,8 +11,10 @@ import {
 export class TimerEngine {
   constructor() {
     this.activeTimer = loadActiveTimerRaw();
-    this.listeners = new Set();
+    this.tickListeners = new Set();
+    this.stateListeners = new Set();
     this.tickIntervalId = null;
+    this.nextMidnightMs = this.computeNextMidnightMs();
 
     if (this.activeTimer) {
       this.rolloverMidnightIfNeeded();
@@ -22,27 +24,66 @@ export class TimerEngine {
     }
   }
 
-  subscribe(fn) {
-    this.listeners.add(fn);
-    return () => this.listeners.delete(fn);
+  computeNextMidnightMs(now = Date.now()) {
+    const d = new Date(now);
+    return new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1, 0, 0, 0, 0).getTime();
   }
 
-  notify() {
-    for (const fn of this.listeners) {
-      fn(this.getSnapshot());
+  subscribe(fn) {
+    this.tickListeners.add(fn);
+    this.stateListeners.add(fn);
+    return () => {
+      this.tickListeners.delete(fn);
+      this.stateListeners.delete(fn);
+    };
+  }
+
+  // Har 1000ms sirf clock text node update karne ke liye lightweight listener
+  subscribeTick(fn) {
+    this.tickListeners.add(fn);
+    return () => this.tickListeners.delete(fn);
+  }
+
+  // Start, pause, resume, lap, save ya midnight rollover par full UI sync karne ke liye listener
+  subscribeState(fn) {
+    this.stateListeners.add(fn);
+    return () => this.stateListeners.delete(fn);
+  }
+
+  notifyTick(now = Date.now()) {
+    const tickInfo = {
+      category: this.activeTimer?.category || null,
+      subCategory: this.activeTimer?.subCategory || null,
+      isRunning: Boolean(this.activeTimer?.isRunning),
+      elapsedMs: this.getElapsedMs(now),
+    };
+    for (const fn of this.tickListeners) {
+      fn(tickInfo);
     }
   }
 
-  // Har second UI update trigger karta hai, par asli time calculation Date.now() se hoti hai
+  notify(now = Date.now()) {
+    const snap = this.getSnapshot(now);
+    for (const fn of this.stateListeners) {
+      fn(snap);
+    }
+  }
+
+  // Har second sirf lightweight clock tick chalata hai (no localStorage write, no DOM/chart rebuild)
   startTicking() {
     this.stopTicking();
+    this.nextMidnightMs = this.computeNextMidnightMs();
     this.tickIntervalId = setInterval(() => {
       if (!this.activeTimer || !this.activeTimer.isRunning) {
         this.stopTicking();
         return;
       }
-      this.rolloverMidnightIfNeeded();
-      this.notify();
+      const now = Date.now();
+      if (now >= this.nextMidnightMs && this.rolloverMidnightIfNeeded(now)) {
+        this.nextMidnightMs = this.computeNextMidnightMs(now);
+        this.notify(now);
+      }
+      this.notifyTick(now);
     }, 1000);
   }
 
@@ -56,11 +97,14 @@ export class TimerEngine {
   // Agar timer chalte-chalte raat 12 baje (midnight) cross kare toh pichhle din ka hissa alag bucket me daal deta hai
   rolloverMidnightIfNeeded(now = Date.now()) {
     if (!this.activeTimer || !this.activeTimer.isRunning || this.activeTimer.startTime == null) {
-      return;
+      return false;
     }
     const startDateKey = getLocalDateKey(this.activeTimer.startTime);
     const nowDateKey = getLocalDateKey(now);
-    if (startDateKey === nowDateKey) return;
+    if (startDateKey === nowDateKey) {
+      this.nextMidnightMs = this.computeNextMidnightMs(now);
+      return false;
+    }
 
     const todayStart = new Date(now);
     todayStart.setHours(0, 0, 0, 0);
@@ -76,7 +120,9 @@ export class TimerEngine {
       0
     );
     this.activeTimer.startTime = todayStartMs;
+    this.nextMidnightMs = this.computeNextMidnightMs(now);
     saveActiveTimerRaw(this.activeTimer);
+    return true;
   }
 
   // Date.now() aur accumulatedMs se exact elapsed time calculate karta hai

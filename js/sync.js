@@ -5,16 +5,25 @@ import {
   createId,
   loadState,
   loadSyncQueue,
+  mergeUsersLists,
   normalizeState,
-  readAuthProfileFromStorage,
+  readActiveUserFromStorage,
+  readUsersListFromStorage,
   resolvePreferredAuthProfile,
   saveSyncQueue,
+  writeUsersListToStorage,
 } from './storage.js';
 
 let syncInProgress = false;
 let twoWayLock = false;
 let lastSyncError = null;
 let cloudAuthBackfillQueued = false;
+let startupRestoreDone = false;
+
+export function resetSyncSessionGuards() {
+  startupRestoreDone = false;
+  cloudAuthBackfillQueued = false;
+}
 
 export function clearSyncError() {
   lastSyncError = null;
@@ -328,7 +337,7 @@ export async function restoreFromGoogleSheet(scriptUrl) {
     const hasKnownKeys =
       rawCandidate &&
       typeof rawCandidate === 'object' &&
-      ['authProfile', 'settings', 'sessions', 'runs', 'repsByDate', 'ssbNotes', 'journalByDate', 'bcaSubjects'].some(
+      ['authProfile', 'usersList', 'settings', 'sessions', 'runs', 'repsByDate', 'ssbNotes', 'journalByDate', 'bcaSubjects'].some(
         (k) => k in rawCandidate
       );
 
@@ -339,15 +348,32 @@ export async function restoreFromGoogleSheet(scriptUrl) {
     if (payload.authProfile && !rawCandidate.authProfile) {
       rawCandidate.authProfile = payload.authProfile;
     }
+    if (Array.isArray(payload.usersList) && !Array.isArray(rawCandidate.usersList)) {
+      rawCandidate.usersList = payload.usersList;
+    }
 
     const restoredState = normalizeState(rawCandidate);
-    const cloudHadAuthProfile = Boolean(restoredState.authProfile);
+    const cloudHadAuthProfile = Boolean(restoredState.authProfile || restoredState.usersList.length > 0);
 
-    // Local device par valid authProfile ho aur cloud backup me missing/null ho toh local authProfile kabhi wipe na karein
-    const localAuth = readAuthProfileFromStorage() || loadState().authProfile;
+    // Local device ke cds_bca_users_list aur active user ko cloud restore par kabhi delete/overwrite na hone dein
+    const localUsers = readUsersListFromStorage();
+    const localStateFallback = loadState();
+    restoredState.usersList = mergeUsersLists(
+      mergeUsersLists(localUsers, localStateFallback.usersList),
+      restoredState.usersList
+    );
+
+    const localAuth = readActiveUserFromStorage() || localStateFallback.authProfile;
     const resolvedAuth = resolvePreferredAuthProfile(localAuth, restoredState.authProfile);
     if (resolvedAuth) {
-      restoredState.authProfile = resolvedAuth;
+      restoredState.usersList = mergeUsersLists(restoredState.usersList, [resolvedAuth]);
+      const freshMatch = restoredState.usersList.find(
+        (u) => u.username.toLowerCase() === resolvedAuth.username.toLowerCase()
+      );
+      restoredState.authProfile = freshMatch || resolvedAuth;
+    }
+    if (restoredState.usersList.length > 0) {
+      writeUsersListToStorage(restoredState.usersList);
     }
 
     // User ka active scriptUrl preserve rakhein agar cloud backup me placeholder ho
@@ -372,8 +398,12 @@ export async function restoreFromGoogleSheet(scriptUrl) {
   }
 }
 
-// 2-Way Background Sync: Pehle offline syncQueue flush karta hai, phir empty hone par cloud se latest state pull karta hai
-export async function runTwoWaySync(scriptUrl, onStatusChange = null) {
+// 2-Way Background Sync: Pehle offline syncQueue flush karta hai, phir page load par ek hi baar cloud state pull karta hai
+export async function runTwoWaySync(
+  scriptUrl,
+  onStatusChange = null,
+  { autoRestoreOnce = false, forceRestore = false } = {}
+) {
   if (twoWayLock || syncInProgress) {
     return { ok: false, skipped: true, reason: 'Sync already in progress' };
   }
@@ -398,6 +428,18 @@ export async function runTwoWaySync(scriptUrl, onStatusChange = null) {
       };
     }
 
+    // Startup/online par ?action=restore page load ke dauran sirf ek baar chale (loops avoid karne ke liye)
+    if (autoRestoreOnce && startupRestoreDone && !forceRestore) {
+      return {
+        ok: true,
+        syncedCount: pushRes.syncedCount || 0,
+        restored: false,
+        skippedRestore: true,
+        empty: false,
+        state: null,
+      };
+    }
+
     // Step 2: Queue empty hone ke baad silently latest cloud backup fetch karein
     syncInProgress = true;
     if (onStatusChange) onStatusChange();
@@ -413,6 +455,7 @@ export async function runTwoWaySync(scriptUrl, onStatusChange = null) {
       };
     }
 
+    startupRestoreDone = true;
     lastSyncError = null;
     if (!pullRes.empty && pullRes.state?.authProfile && !pullRes.cloudHadAuthProfile && !cloudAuthBackfillQueued) {
       cloudAuthBackfillQueued = true;
@@ -432,7 +475,7 @@ export async function runTwoWaySync(scriptUrl, onStatusChange = null) {
     twoWayLock = false;
     if (onStatusChange) onStatusChange();
     if (loadSyncQueue().length > 0 && (typeof navigator === 'undefined' || navigator.onLine)) {
-      // Pull ke dauran ya backfill me naya item queue hua ho toh turant push karein
+      // Pull ke dauran ya backfill me naya item queue hua ho toh ek baar push karein
       setTimeout(() => {
         processSyncQueue(scriptUrl, onStatusChange).catch(() => {});
       }, 0);

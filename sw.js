@@ -1,5 +1,5 @@
 // Service Worker: App ko 100% offline chalane ke liye sabhi local files cache karta hai
-const CACHE_NAME = 'cds-bca-command-v10';
+const CACHE_NAME = 'cds-bca-command-v11';
 
 const APP_SHELL_ASSETS = [
   './',

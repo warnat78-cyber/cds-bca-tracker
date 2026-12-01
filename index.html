@@ -30,6 +30,10 @@
       </div>
 
       <div class="header-badges">
+        <span id="header-user-badge" class="user-pill" title="Active User Profile" hidden>
+          <span aria-hidden="true">&#128100;</span>
+          <span id="header-user-name"></span>
+        </span>
         <span id="sync-status-pill" class="status-pill" aria-live="polite" title="Google Sheets Sync Status">
           <span class="status-dot" aria-hidden="true"></span>
           <span id="sync-status-label">Synced &#10003;</span>
@@ -722,15 +726,26 @@
                 <button type="button" id="settings-lock-now-btn" class="btn btn-sm btn-secondary">Lock Now</button>
               </div>
 
+              <div class="security-user-switch sub-section">
+                <div class="field">
+                  <label for="sec-switch-user-select">Saved Accounts on This Device</label>
+                  <select id="sec-switch-user-select"></select>
+                </div>
+                <div class="btn-row">
+                  <button type="button" id="sec-switch-user-btn" class="btn btn-sm btn-secondary">Switch User (Login)</button>
+                  <button type="button" id="sec-add-user-btn" class="btn btn-sm btn-outline">Add New User</button>
+                </div>
+              </div>
+
               <form id="account-security-form" class="stacked-form sub-section" aria-labelledby="account-sec-heading">
                 <div class="two-col-compact">
                   <div class="field">
                     <label for="sec-display-name">Display Name</label>
-                    <input type="text" id="sec-display-name" name="displayName" autocomplete="name" maxlength="60" required>
+                    <input type="text" id="sec-display-name" name="displayName" autocomplete="name" maxlength="80" required>
                   </div>
                   <div class="field">
                     <label for="sec-username">Username</label>
-                    <input type="text" id="sec-username" name="username" autocomplete="username" autocorrect="off" autocapitalize="none" spellcheck="false" maxlength="40" required>
+                    <input type="text" id="sec-username" name="username" autocomplete="username" autocorrect="off" autocapitalize="none" spellcheck="false" maxlength="60" required>
                   </div>
                 </div>
 
@@ -840,15 +855,20 @@
 
       <p id="auth-timer-note" class="auth-timer-note" hidden></p>
 
-      <!-- First-Time Account Setup Form -->
+      <div id="auth-mode-tabs" class="auth-mode-tabs" role="group" aria-label="Account mode">
+        <button type="button" id="auth-tab-login" class="auth-tab-btn" aria-pressed="true">Login</button>
+        <button type="button" id="auth-tab-signup" class="auth-tab-btn" aria-pressed="false">Create New User</button>
+      </div>
+
+      <!-- First-Time / Add New User Form -->
       <form id="auth-setup-form" class="stacked-form" aria-labelledby="auth-heading">
         <div class="field">
           <label for="auth-setup-name">Display Name</label>
-          <input type="text" id="auth-setup-name" name="displayName" autocomplete="name" enterkeyhint="next" maxlength="60" required placeholder="E.g., Cadet Rahul">
+          <input type="text" id="auth-setup-name" name="displayName" autocomplete="name" enterkeyhint="next" maxlength="80" required placeholder="E.g., Natwar Singh">
         </div>
         <div class="field">
           <label for="auth-setup-username">Username</label>
-          <input type="text" id="auth-setup-username" name="username" autocomplete="username" autocorrect="off" autocapitalize="none" spellcheck="false" enterkeyhint="next" maxlength="40" required placeholder="E.g., rahul_cds">
+          <input type="text" id="auth-setup-username" name="username" autocomplete="username" autocorrect="off" autocapitalize="none" spellcheck="false" enterkeyhint="next" maxlength="60" required placeholder="E.g., NatwarSingh">
         </div>
         <div class="field">
           <label for="auth-setup-password">Password</label>
@@ -872,14 +892,21 @@
           </div>
         </div>
         <p id="auth-setup-error" class="auth-error" role="alert" hidden></p>
-        <button type="submit" class="btn btn-cds">Create Offline Profile</button>
+        <div class="btn-row">
+          <button type="button" id="auth-setup-cancel-btn" class="btn btn-outline" hidden>Cancel</button>
+          <button type="submit" class="btn btn-cds auth-submit-grow">Create Offline User</button>
+        </div>
       </form>
 
       <!-- Login Form -->
       <form id="auth-login-form" class="stacked-form" aria-labelledby="auth-heading" hidden>
+        <div id="auth-saved-user-wrap" class="field" hidden>
+          <label for="auth-user-select">Saved Accounts on This Device</label>
+          <select id="auth-user-select"></select>
+        </div>
         <div class="field">
           <label for="auth-login-username">Username</label>
-          <input type="text" id="auth-login-username" name="username" autocomplete="username" autocorrect="off" autocapitalize="none" spellcheck="false" enterkeyhint="next" required>
+          <input type="text" id="auth-login-username" name="username" autocomplete="username" autocorrect="off" autocapitalize="none" spellcheck="false" enterkeyhint="next" required placeholder="Enter or select username">
         </div>
         <div class="field">
           <label for="auth-login-password">Password</label>
@@ -889,7 +916,10 @@
           </div>
         </div>
         <p id="auth-login-error" class="auth-error" role="alert" hidden></p>
-        <button type="submit" class="btn btn-primary">Sign In</button>
+        <div class="btn-row">
+          <button type="button" id="auth-login-cancel-btn" class="btn btn-outline" hidden>Cancel</button>
+          <button type="submit" class="btn btn-primary auth-submit-grow">Sign In</button>
+        </div>
         <div class="auth-footer-links">
           <button type="button" id="auth-forgot-btn" class="btn-link">Forgot Password?</button>
         </div>
@@ -897,6 +927,10 @@
 
       <!-- Forgot Password / PIN Reset Form -->
       <form id="auth-reset-form" class="stacked-form" aria-labelledby="auth-heading" hidden>
+        <div class="field">
+          <label for="auth-reset-username">Account Username</label>
+          <input type="text" id="auth-reset-username" name="username" autocomplete="username" autocorrect="off" autocapitalize="none" spellcheck="false" enterkeyhint="next" required placeholder="Enter saved username">
+        </div>
         <div class="field">
           <label for="auth-reset-pin">4-Digit Recovery PIN</label>
           <div class="password-wrap">

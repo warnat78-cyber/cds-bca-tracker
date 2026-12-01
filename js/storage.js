@@ -1,6 +1,8 @@
 // Storage module: LocalStorage data manage karta hai bina kisi server ke, crash-safe JSON schema ke saath
 
 export const STORAGE_KEY = 'cds_bca_command_center_v1';
+export const USERS_LIST_KEY = 'cds_bca_users_list';
+export const ACTIVE_USER_KEY = 'cds_bca_active_user';
 export const AUTH_PROFILE_KEY = 'cds_bca_auth_profile';
 export const ACTIVE_TIMER_KEY = 'cds_bca_active_timer_v1';
 export const SYNC_QUEUE_KEY = 'cds_bca_sync_queue_v1';
@@ -17,6 +19,7 @@ export const DEFAULT_BCA_SUBJECTS = [
 export const DEFAULT_STATE = {
   version: 1,
   authProfile: null,
+  usersList: [],
   settings: {
     cdsTargetMin: 180,      // 3.0 hrs default
     bcaTargetMin: 210,      // 3.5 hrs default
@@ -106,12 +109,12 @@ function isValidDateKey(str) {
   return typeof str === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(str);
 }
 
-// Auth profile object ko clean validate aur normalize karta hai (autoLock aur autoLockOnOpen dono sync rakhta hai)
+// Auth profile object ko clean validate aur normalize karta hai (idempotent, exact username case preserve karta hai)
 export function normalizeAuthProfile(rawProfile) {
   if (!rawProfile || typeof rawProfile !== 'object') return null;
   const username = typeof rawProfile.username === 'string'
-    ? rawProfile.username.trim().slice(0, 40)
-    : String(rawProfile.username || '').trim().slice(0, 40);
+    ? rawProfile.username.trim().slice(0, 60)
+    : String(rawProfile.username || '').trim().slice(0, 60);
   const passwordHash = typeof rawProfile.passwordHash === 'string'
     ? rawProfile.passwordHash.trim().slice(0, 128)
     : '';
@@ -120,11 +123,16 @@ export function normalizeAuthProfile(rawProfile) {
   const autoLockFlag = rawProfile.autoLockOnOpen !== false && rawProfile.autoLock !== false;
   const createdAt = Number.isFinite(Number(rawProfile.createdAt)) ? Number(rawProfile.createdAt) : Date.now();
   const updatedAt = Number.isFinite(Number(rawProfile.updatedAt)) ? Number(rawProfile.updatedAt) : createdAt;
+  const stableFallbackId = `usr_${username.toLowerCase().replace(/[^a-z0-9_-]+/g, '_')}`;
+  const id = typeof rawProfile.id === 'string' && rawProfile.id.trim()
+    ? rawProfile.id.trim().slice(0, 80)
+    : stableFallbackId;
 
   return {
+    id,
     displayName: typeof rawProfile.displayName === 'string'
-      ? rawProfile.displayName.trim().slice(0, 60) || 'Cadet'
-      : 'Cadet',
+      ? rawProfile.displayName.trim().slice(0, 80) || username
+      : username,
     username,
     salt: typeof rawProfile.salt === 'string' ? rawProfile.salt.slice(0, 80) : '',
     passwordHash,
@@ -136,7 +144,41 @@ export function normalizeAuthProfile(rawProfile) {
   };
 }
 
-// Dedicated localStorage key se authProfile safely read karta hai
+// Users array ko normalize aur case-insensitive username se deduplicate karta hai
+export function normalizeUsersList(rawList) {
+  if (!Array.isArray(rawList)) return [];
+  const byKey = new Map();
+  for (const item of rawList) {
+    const clean = normalizeAuthProfile(item);
+    if (!clean) continue;
+    const key = clean.username.trim().toLowerCase();
+    const existing = byKey.get(key);
+    if (!existing || (clean.updatedAt || 0) >= (existing.updatedAt || 0)) {
+      byKey.set(key, clean);
+    }
+  }
+  return [...byKey.values()];
+}
+
+// Local users aur cloud/incoming users ko merge karta hai (local accounts kabhi delete ya overwrite nahi hote)
+export function mergeUsersLists(localUsers = [], incomingUsers = []) {
+  const byKey = new Map();
+  for (const u of normalizeUsersList(localUsers)) {
+    byKey.set(u.username.trim().toLowerCase(), u);
+  }
+  for (const u of normalizeUsersList(incomingUsers)) {
+    const key = u.username.trim().toLowerCase();
+    const existing = byKey.get(key);
+    if (!existing) {
+      byKey.set(key, u);
+    } else if ((u.updatedAt || 0) > (existing.updatedAt || 0)) {
+      byKey.set(key, u);
+    }
+  }
+  return [...byKey.values()];
+}
+
+// Dedicated localStorage key (cds_bca_auth_profile legacy compat) se authProfile read karta hai
 export function readAuthProfileFromStorage() {
   try {
     const rawText = localStorage.getItem(AUTH_PROFILE_KEY);
@@ -148,31 +190,99 @@ export function readAuthProfileFromStorage() {
   }
 }
 
-// Dedicated localStorage key me authProfile likh kar valid JSON save verify karta hai
+// Multi-user storage (cds_bca_users_list) se sabhi saved users read karta hai
+export function readUsersListFromStorage() {
+  try {
+    const rawText = localStorage.getItem(USERS_LIST_KEY);
+    const list = rawText ? normalizeUsersList(JSON.parse(rawText)) : [];
+    const legacy = readAuthProfileFromStorage();
+    return legacy ? mergeUsersLists(list, [legacy]) : list;
+  } catch (err) {
+    console.warn('Users list storage read failed:', err);
+    const legacy = readAuthProfileFromStorage();
+    return legacy ? [legacy] : [];
+  }
+}
+
+// Multi-user array ko cds_bca_users_list me likh kar valid JSON verify karta hai
+export function writeUsersListToStorage(usersList) {
+  const cleanList = normalizeUsersList(usersList);
+  try {
+    localStorage.setItem(USERS_LIST_KEY, JSON.stringify(cleanList));
+    const verifiedRaw = localStorage.getItem(USERS_LIST_KEY);
+    if (!verifiedRaw) {
+      return { ok: false, error: 'Users list localStorage me save nahi hui.' };
+    }
+    const verifiedList = normalizeUsersList(JSON.parse(verifiedRaw));
+    if (verifiedList.length !== cleanList.length) {
+      return { ok: false, error: 'Saved users list JSON verification fail hui.' };
+    }
+    return { ok: true, users: verifiedList };
+  } catch (err) {
+    console.error('Users list write failed:', err);
+    return { ok: false, error: err.message || 'Users storage write failed' };
+  }
+}
+
+// Active user storage (cds_bca_active_user) read karta hai (JSON object ya string username/id dono support karta hai)
+export function readActiveUserFromStorage() {
+  const users = readUsersListFromStorage();
+  try {
+    const raw = localStorage.getItem(ACTIVE_USER_KEY);
+    if (raw) {
+      let parsed = null;
+      try {
+        parsed = JSON.parse(raw);
+      } catch {
+        parsed = raw;
+      }
+      if (parsed && typeof parsed === 'object') {
+        const clean = normalizeAuthProfile(parsed);
+        if (clean) {
+          const matched = users.find((u) => u.username.toLowerCase() === clean.username.toLowerCase());
+          return resolvePreferredAuthProfile(clean, matched);
+        }
+      } else if (typeof parsed === 'string' && parsed.trim()) {
+        const q = parsed.trim().toLowerCase();
+        const found = users.find((u) => u.id.toLowerCase() === q || u.username.toLowerCase() === q);
+        if (found) return found;
+      }
+    }
+  } catch (err) {
+    console.warn('Active user storage read failed:', err);
+  }
+  return readAuthProfileFromStorage() || (users.length === 1 ? users[0] : null);
+}
+
+// Dedicated localStorage keys me active user likh kar JSON verify karta hai
 export function writeAuthProfileToStorage(profile) {
   const clean = normalizeAuthProfile(profile);
   if (!clean) {
     return { ok: false, error: 'Invalid auth profile data.' };
   }
   try {
-    localStorage.setItem(AUTH_PROFILE_KEY, JSON.stringify(clean));
-    const verifiedRaw = localStorage.getItem(AUTH_PROFILE_KEY);
+    const serialized = JSON.stringify(clean);
+    localStorage.setItem(ACTIVE_USER_KEY, serialized);
+    localStorage.setItem(AUTH_PROFILE_KEY, serialized);
+    const verifiedRaw = localStorage.getItem(ACTIVE_USER_KEY);
     if (!verifiedRaw) {
-      return { ok: false, error: 'Profile localStorage me verify nahi ho saki.' };
+      return { ok: false, error: 'Active user localStorage me verify nahi ho saka.' };
     }
     const verifiedParsed = normalizeAuthProfile(JSON.parse(verifiedRaw));
     if (!verifiedParsed || verifiedParsed.username !== clean.username || verifiedParsed.passwordHash !== clean.passwordHash) {
-      return { ok: false, error: 'Saved auth profile JSON verification fail hui.' };
+      return { ok: false, error: 'Saved active user JSON verification fail hui.' };
     }
     return { ok: true, profile: verifiedParsed };
   } catch (err) {
-    console.error('Auth profile storage write failed:', err);
+    console.error('Active user storage write failed:', err);
     return { ok: false, error: err.message || 'Auth storage write failed' };
   }
 }
 
 export function removeAuthProfileFromStorage() {
   try {
+    localStorage.removeItem(USERS_LIST_KEY);
+    localStorage.removeItem(ACTIVE_USER_KEY);
     localStorage.removeItem(AUTH_PROFILE_KEY);
     return true;
   } catch {
@@ -180,12 +290,15 @@ export function removeAuthProfileFromStorage() {
   }
 }
 
-// Cloud ya partial state ke saath merge karte waqt local valid authProfile ko null/missing overwrite se bachata hai
+// Cloud ya partial state ke saath merge karte waqt local active authProfile ko null/missing ya doosre user se overwrite hone se bachata hai
 export function resolvePreferredAuthProfile(localAuth, incomingAuth) {
   const localClean = normalizeAuthProfile(localAuth);
   const incomingClean = normalizeAuthProfile(incomingAuth);
   if (!incomingClean) return localClean;
   if (!localClean) return incomingClean;
+  if (localClean.username.toLowerCase() !== incomingClean.username.toLowerCase()) {
+    return localClean;
+  }
   return (localClean.updatedAt || 0) > (incomingClean.updatedAt || 0) ? localClean : incomingClean;
 }
 
@@ -194,8 +307,17 @@ export function normalizeState(raw) {
   const base = structuredClone(DEFAULT_STATE);
   if (!raw || typeof raw !== 'object') return base;
 
-  // Offline lock/auth profile ko safely validate karta hai (cloud sync aur backup me preserve hota hai)
-  base.authProfile = normalizeAuthProfile(raw.authProfile);
+  // Offline lock/auth profile aur usersList ko safely normalize aur link karta hai
+  const normalizedActive = normalizeAuthProfile(raw.authProfile);
+  let mergedUsers = normalizeUsersList(raw.usersList);
+  if (normalizedActive) {
+    mergedUsers = mergeUsersLists(mergedUsers, [normalizedActive]);
+  }
+  base.usersList = mergedUsers;
+  if (normalizedActive) {
+    const matching = mergedUsers.find((u) => u.username.toLowerCase() === normalizedActive.username.toLowerCase());
+    base.authProfile = matching || normalizedActive;
+  }
 
   if (raw.settings && typeof raw.settings === 'object') {
     base.settings.cdsTargetMin = clampInt(raw.settings.cdsTargetMin, 0, 1440, base.settings.cdsTargetMin);
@@ -294,41 +416,71 @@ export function normalizeState(raw) {
 }
 
 export function loadState() {
-  const dedicatedAuth = readAuthProfileFromStorage();
+  const localUsers = readUsersListFromStorage();
+  const dedicatedActive = readActiveUserFromStorage();
+  const hydrateAuth = (target) => {
+    target.usersList = mergeUsersLists(localUsers, target.usersList);
+    if (target.authProfile) {
+      target.usersList = mergeUsersLists(target.usersList, [target.authProfile]);
+    }
+    target.authProfile = resolvePreferredAuthProfile(dedicatedActive, target.authProfile);
+    if (!target.authProfile && target.usersList.length === 1) {
+      target.authProfile = target.usersList[0];
+    }
+    if (target.usersList.length > 0 && !localStorage.getItem(USERS_LIST_KEY)) {
+      writeUsersListToStorage(target.usersList);
+    }
+    if (target.authProfile && !localStorage.getItem(ACTIVE_USER_KEY)) {
+      writeAuthProfileToStorage(target.authProfile);
+    }
+    return target;
+  };
+
   try {
     const rawText = localStorage.getItem(STORAGE_KEY);
     if (!rawText) {
-      const initial = structuredClone(DEFAULT_STATE);
-      if (dedicatedAuth) {
-        initial.authProfile = dedicatedAuth;
-      }
-      return initial;
+      return hydrateAuth(structuredClone(DEFAULT_STATE));
     }
     const parsed = JSON.parse(rawText);
-    const clean = normalizeState(parsed);
-    clean.authProfile = resolvePreferredAuthProfile(dedicatedAuth, clean.authProfile);
-    if (clean.authProfile && !dedicatedAuth) {
-      writeAuthProfileToStorage(clean.authProfile);
-    }
-    return clean;
+    return hydrateAuth(normalizeState(parsed));
   } catch (err) {
     console.warn('LocalStorage read failed, fallback state loaded:', err);
-    const fallback = structuredClone(DEFAULT_STATE);
-    if (dedicatedAuth) {
-      fallback.authProfile = dedicatedAuth;
-    }
-    return fallback;
+    return hydrateAuth(structuredClone(DEFAULT_STATE));
   }
 }
 
+let debouncedSaveTimerId = null;
+let pendingStateSnapshot = null;
+
 export function saveState(state, { allowClearAuth = false } = {}) {
+  if (debouncedSaveTimerId !== null) {
+    clearTimeout(debouncedSaveTimerId);
+    debouncedSaveTimerId = null;
+    pendingStateSnapshot = null;
+  }
   try {
     const clean = normalizeState(state);
     if (!allowClearAuth) {
-      const dedicatedAuth = readAuthProfileFromStorage();
-      clean.authProfile = resolvePreferredAuthProfile(dedicatedAuth, clean.authProfile);
+      const localUsers = readUsersListFromStorage();
+      const dedicatedActive = readActiveUserFromStorage();
+      clean.usersList = mergeUsersLists(localUsers, clean.usersList);
+      if (!clean.authProfile) {
+        clean.authProfile = dedicatedActive;
+      } else if (dedicatedActive && dedicatedActive.username.toLowerCase() === clean.authProfile.username.toLowerCase()) {
+        clean.authProfile = resolvePreferredAuthProfile(dedicatedActive, clean.authProfile);
+      }
+      if (clean.authProfile) {
+        clean.usersList = mergeUsersLists(clean.usersList, [clean.authProfile]);
+        const freshMatch = clean.usersList.find(
+          (u) => u.username.toLowerCase() === clean.authProfile.username.toLowerCase()
+        );
+        if (freshMatch) clean.authProfile = freshMatch;
+      }
     }
     localStorage.setItem(STORAGE_KEY, JSON.stringify(clean));
+    if (!allowClearAuth || clean.usersList.length > 0) {
+      writeUsersListToStorage(clean.usersList);
+    }
     if (clean.authProfile) {
       writeAuthProfileToStorage(clean.authProfile);
     }
@@ -337,6 +489,35 @@ export function saveState(state, { allowClearAuth = false } = {}) {
     console.error('LocalStorage save failed:', err);
     return { ok: false, error: err.message || 'Storage full or unavailable' };
   }
+}
+
+// High-frequency clicks (e.g. reps counter) ke liye debounced localStorage save
+export function saveStateDebounced(state, delayMs = 250) {
+  pendingStateSnapshot = state;
+  if (debouncedSaveTimerId !== null) {
+    clearTimeout(debouncedSaveTimerId);
+  }
+  debouncedSaveTimerId = setTimeout(() => {
+    debouncedSaveTimerId = null;
+    const snap = pendingStateSnapshot;
+    pendingStateSnapshot = null;
+    if (snap) {
+      saveState(snap);
+    }
+  }, delayMs);
+}
+
+export function flushPendingStateSave() {
+  if (debouncedSaveTimerId !== null) {
+    clearTimeout(debouncedSaveTimerId);
+    debouncedSaveTimerId = null;
+  }
+  if (pendingStateSnapshot) {
+    const snap = pendingStateSnapshot;
+    pendingStateSnapshot = null;
+    return saveState(snap);
+  }
+  return null;
 }
 
 export function loadActiveTimerRaw() {
@@ -444,7 +625,7 @@ export function parseBackupJson(jsonText) {
       return { ok: false, error: 'Invalid JSON structure.' };
     }
     const candidate = parsed.data && typeof parsed.data === 'object' ? parsed.data : parsed;
-    if (!candidate.settings && !Array.isArray(candidate.sessions) && !candidate.journalByDate && !candidate.authProfile) {
+    if (!candidate.settings && !Array.isArray(candidate.sessions) && !candidate.journalByDate && !candidate.authProfile && !Array.isArray(candidate.usersList)) {
       return { ok: false, error: 'Backup format recognized nahi hua.' };
     }
     const cleanState = normalizeState(candidate);

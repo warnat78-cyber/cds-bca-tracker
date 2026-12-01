@@ -6,11 +6,15 @@ import {
   calculateStreaks,
   createId,
   exportBackupJson,
+  flushPendingStateSave,
   getLocalDateKey,
   loadState,
+  mergeUsersLists,
+  normalizeState,
   parseBackupJson,
   resolvePreferredAuthProfile,
   saveState,
+  saveStateDebounced,
   saveSyncQueue,
   shiftLocalDateKey,
 } from './storage.js';
@@ -24,6 +28,7 @@ import {
   getSyncStatusSummary,
   isScriptUrlConfigured,
   processSyncQueue,
+  resetSyncSessionGuards,
   restoreFromGoogleSheet,
   runTwoWaySync,
   testScriptConnection,
@@ -34,17 +39,19 @@ import {
   formatHoursMinutes,
 } from './timer.js';
 import {
+  authenticateUser,
   clearLockSessionFlags,
   clearOfflineAuthProfile,
-  createAndPersistAuthProfile,
+  findUserByUsername,
   isAppLocked,
-  loadOfflineAuthProfile,
+  loadActiveUser,
+  loadUsersList,
   markSessionLocked,
   markSessionUnlocked,
   persistOfflineAuthProfile,
-  resetPasswordWithPin,
+  registerUserOffline,
+  resetUserPasswordWithPin,
   updateSecurityProfile,
-  verifyCredentials,
 } from './auth.js';
 import {
   generateDetailedPdfReport,
@@ -68,7 +75,14 @@ let state = loadState();
 const timer = new TimerEngine();
 let activeView = 'dashboard';
 let deferredInstallPrompt = null;
-let lastChartDrawAt = 0;
+let listenersReady = false;
+let overlayIntentionalOpen = false;
+let authDisplayMode = null; // 'login' | 'setup' | 'reset' | null
+let bootTimestampMs = Date.now();
+let lastOnlineSyncAt = 0;
+let lastTickMinuteBucket = -1;
+let cachedClockKey = null;
+let cachedClockEl = null;
 
 // Helper: XSS-safe DOM element builder (innerHTML bilkul use nahi karta)
 function el(tag, attrs = {}, ...children) {
@@ -206,7 +220,6 @@ function askConfirmation({ title, message, confirmLabel = 'Confirm', isDanger = 
       dialog.removeEventListener('close', onClose);
       resolve(confirmed);
     };
-    if (dialog.open) dialog.close();
     if (dialog.open) dialog.close();
     dialog.addEventListener('close', onClose);
     dialog.showModal();
@@ -390,10 +403,46 @@ function getTodaySubjectMs(category, subCategory, activeSnapshot) {
   return ms;
 }
 
-// Har second call hone wala lightweight UI sync (clocks + live rings + KPIs)
+// Sirf har 1000ms timer clock text node update karta hai (no full DOM re-render, no chart redraw, no localStorage write)
+function onTimerTick(tickInfo) {
+  if (!tickInfo || !tickInfo.category) return;
+  const hms = formatDurationHMS(tickInfo.elapsedMs);
+
+  const gtClockEl = document.getElementById('gt-clock');
+  if (gtClockEl && gtClockEl.textContent !== hms) {
+    gtClockEl.textContent = hms;
+  }
+
+  const targetKey = `${tickInfo.category}:${tickInfo.subCategory}`;
+  if (cachedClockKey !== targetKey || !cachedClockEl?.isConnected) {
+    cachedClockKey = targetKey;
+    cachedClockEl = document.querySelector(`[data-clock-for="${CSS.escape(targetKey)}"]`);
+  }
+  if (cachedClockEl && cachedClockEl.textContent !== hms) {
+    cachedClockEl.textContent = hms;
+  }
+
+  const authOverlay = document.getElementById('auth-overlay');
+  if (authOverlay && !authOverlay.hidden) {
+    const noteEl = document.getElementById('auth-timer-note');
+    if (noteEl && !noteEl.hidden) {
+      const stateLabel = tickInfo.isRunning ? 'running in background' : 'paused';
+      noteEl.textContent = `⏱️ Active timer ${stateLabel}: ${tickInfo.subCategory} (${hms})`;
+    }
+  }
+
+  // Dashboard rings aur "today" minute badges sirf minute change hone par update karein
+  const minuteBucket = Math.floor(tickInfo.elapsedMs / 60_000);
+  if (minuteBucket !== lastTickMinuteBucket) {
+    lastTickMinuteBucket = minuteBucket;
+    updateTelemetryNumbersOnly(false);
+  }
+}
+
+// Timer state change, save, switch view ya initial load par poora telemetry/control UI sync karta hai
 function updateLiveTimersAndStats(forceCharts = false) {
   const snap = timer.getSnapshot();
-  const todayKey = getLocalDateKey();
+  lastTickMinuteBucket = snap.active ? Math.floor(snap.elapsedMs / 60_000) : -1;
 
   // 1. Global Sticky Timer Strip (aur lock overlay background timer banner)
   updateLockedTimerBanner(snap);
@@ -423,8 +472,16 @@ function updateLiveTimersAndStats(forceCharts = false) {
   document.querySelectorAll('[data-clock-for]').forEach((clockEl) => {
     const key = clockEl.getAttribute('data-clock-for');
     const isMatch = snap.active && `${snap.active.category}:${snap.active.subCategory}` === key;
+    if (isMatch) {
+      cachedClockKey = key;
+      cachedClockEl = clockEl;
+    }
     clockEl.textContent = isMatch ? formatDurationHMS(snap.elapsedMs) : '00:00:00';
   });
+  if (!snap.active) {
+    cachedClockKey = null;
+    cachedClockEl = null;
+  }
 
   document.querySelectorAll('.sub-card[data-category]').forEach((card) => {
     const cat = card.getAttribute('data-category');
@@ -473,7 +530,14 @@ function updateLiveTimersAndStats(forceCharts = false) {
     lapsWrap.hidden = true;
   }
 
-  // 4. Today's KPIs, Rings & Header Streak
+  updateTelemetryNumbersOnly(forceCharts, snap);
+}
+
+// Dashboard KPIs, rings, streaks, subject badges aur explicit chart redraws update karta hai
+function updateTelemetryNumbersOnly(forceCharts = false, existingSnap = null) {
+  const snap = existingSnap || timer.getSnapshot();
+  const todayKey = getLocalDateKey();
+
   const today = getDayBreakdown(todayKey, snap);
   const cdsTargetMs = state.settings.cdsTargetMin * 60_000;
   const bcaTargetMs = state.settings.bcaTargetMin * 60_000;
@@ -486,7 +550,6 @@ function updateLiveTimersAndStats(forceCharts = false) {
     `Target: ${formatHoursMinutes(totalTargetMs)} (${overallPct}%)`;
   document.getElementById('dash-overall-bar').style.width = `${Math.min(100, overallPct)}%`;
 
-  // Category share split (%)
   const shareCds = today.totalMs > 0 ? Math.round((today.cdsMs / today.totalMs) * 100) : 0;
   const shareBca = today.totalMs > 0 ? Math.round((today.bcaMs / today.totalMs) * 100) : 0;
   const sharePhys = today.totalMs > 0 ? Math.max(0, 100 - shareCds - shareBca) : 0;
@@ -496,12 +559,10 @@ function updateLiveTimersAndStats(forceCharts = false) {
   document.getElementById('split-seg-bca').style.width = `${shareBca}%`;
   document.getElementById('split-seg-phys').style.width = `${sharePhys}%`;
 
-  // Progress Rings
   updateRing('ring-cds', 'ring-cds-pct', 'ring-cds-sub', today.cdsMs, cdsTargetMs);
   updateRing('ring-bca', 'ring-bca-pct', 'ring-bca-sub', today.bcaMs, bcaTargetMs);
   updateRing('ring-physical', 'ring-phys-pct', 'ring-phys-sub', today.physicalMs, physTargetMs);
 
-  // Streaks
   const streaks = calculateStreaks(state, snap.elapsedByDate);
   document.getElementById('header-streak-count').textContent = `${streaks.currentStreak}d`;
   document.getElementById('dash-streak-current').textContent =
@@ -509,7 +570,6 @@ function updateLiveTimersAndStats(forceCharts = false) {
   document.getElementById('dash-streak-meta').textContent =
     `Best: ${streaks.bestStreak}d • ${streaks.todayDone ? 'Today completed ✓' : 'Log session today to keep streak'}`;
 
-  // Subject Today Badges
   document.getElementById('cds-today-english').textContent = `${formatHoursMinutes(getTodaySubjectMs('cds', 'English', snap))} today`;
   document.getElementById('cds-today-gk').textContent = `${formatHoursMinutes(getTodaySubjectMs('cds', 'General Knowledge', snap))} today`;
   document.getElementById('cds-today-maths').textContent = `${formatHoursMinutes(getTodaySubjectMs('cds', 'Elementary Maths', snap))} today`;
@@ -519,10 +579,7 @@ function updateLiveTimersAndStats(forceCharts = false) {
   document.getElementById('bca-today-theory').textContent = `${formatHoursMinutes(getTodaySubjectMs('bca', 'BCA Theory', snap))} today`;
   document.getElementById('bca-today-project').textContent = `${formatHoursMinutes(getTodaySubjectMs('bca', 'Project Work', snap))} today`;
 
-  // Canvas charts ko har 20s ya explicit data change par redraw karein
-  const now = Date.now();
-  if (activeView === 'dashboard' && (forceCharts || now - lastChartDrawAt > 20_000)) {
-    lastChartDrawAt = now;
+  if (activeView === 'dashboard' && forceCharts) {
     renderDashboardCharts(snap, today, shareCds, shareBca, sharePhys);
   }
 }
@@ -632,21 +689,10 @@ function renderSessionsList(listId, filterCategory = null, limit = 12) {
     const delBtn = el('button', {
       type: 'button',
       className: 'btn btn-sm btn-danger-ghost',
+      'data-action': 'delete-session',
+      'data-id': s.id,
       'aria-label': `Delete ${s.subCategory} session from ${s.date}`,
       textContent: 'Delete',
-    });
-    delBtn.addEventListener('click', async () => {
-      const ok = await askConfirmation({
-        title: 'Delete Session?',
-        message: `${s.subCategory} (${formatHoursMinutes(s.durationMs)}) on ${formatDateNice(s.date)} delete karein?`,
-        confirmLabel: 'Delete',
-      });
-      if (!ok) return;
-      state.sessions = state.sessions.filter((item) => item.id !== s.id);
-      const res = saveState(state);
-      if (res.ok) state = res.state;
-      showToast('Session deleted.');
-      renderAll(true);
     });
 
     return el('li', { className: 'log-item' },
@@ -678,21 +724,10 @@ function renderRunsList() {
     const delBtn = el('button', {
       type: 'button',
       className: 'btn btn-sm btn-danger-ghost',
+      'data-action': 'delete-run',
+      'data-id': run.id,
       'aria-label': `Delete ${run.distanceKm} km run from ${run.date}`,
       textContent: 'Delete',
-    });
-    delBtn.addEventListener('click', async () => {
-      const ok = await askConfirmation({
-        title: 'Delete Run Record?',
-        message: `${run.distanceKm} km (${formatDurationHMS(run.durationMs)}) record delete karein?`,
-        confirmLabel: 'Delete',
-      });
-      if (!ok) return;
-      state.runs = state.runs.filter((r) => r.id !== run.id);
-      const res = saveState(state);
-      if (res.ok) state = res.state;
-      showToast('Run deleted.');
-      renderAll(true);
     });
 
     return el('li', { className: 'log-item' },
@@ -741,21 +776,10 @@ function renderSsbNotes() {
     const delBtn = el('button', {
       type: 'button',
       className: 'btn btn-sm btn-danger-ghost',
+      'data-action': 'delete-ssb',
+      'data-id': note.id,
       'aria-label': `Delete SSB note from ${note.date}`,
       textContent: 'Delete',
-    });
-    delBtn.addEventListener('click', async () => {
-      const ok = await askConfirmation({
-        title: 'Delete SSB Note?',
-        message: 'Kya aap ye SSB note delete karna chahte hain?',
-        confirmLabel: 'Delete',
-      });
-      if (!ok) return;
-      state.ssbNotes = state.ssbNotes.filter((n) => n.id !== note.id);
-      const res = saveState(state);
-      if (res.ok) state = res.state;
-      showToast('SSB note deleted.');
-      renderSsbNotes();
     });
 
     return el('li', { className: 'log-item' },
@@ -787,19 +811,10 @@ function renderBcaSubjects() {
     const delBtn = el('button', {
       type: 'button',
       className: 'chip-del-btn',
+      'data-action': 'remove-subject',
+      'data-sub': sub,
       'aria-label': `Remove subject ${sub}`,
       textContent: '×',
-    });
-    delBtn.addEventListener('click', () => {
-      if (state.bcaSubjects.length <= 1) {
-        showToast('Kam se kam 1 subject hona zaroori hai.');
-        return;
-      }
-      state.bcaSubjects = state.bcaSubjects.filter((s) => s !== sub);
-      const res = saveState(state);
-      if (res.ok) state = res.state;
-      renderBcaSubjects();
-      showToast(`${sub} removed.`);
     });
 
     return el('li', { className: 'chip-manage-item' },
@@ -840,35 +855,18 @@ function renderJournalHistory() {
     const openBtn = el('button', {
       type: 'button',
       className: 'btn btn-sm btn-secondary',
+      'data-action': 'edit-journal',
+      'data-date': dateKey,
       textContent: 'Edit',
-    });
-    openBtn.addEventListener('click', () => {
-      document.getElementById('journal-date-input').value = dateKey;
-      loadJournalFormForDate(dateKey);
-      document.getElementById('journal-summary').focus();
     });
 
     const delBtn = el('button', {
       type: 'button',
       className: 'btn btn-sm btn-danger-ghost',
+      'data-action': 'delete-journal',
+      'data-date': dateKey,
       'aria-label': `Delete diary entry for ${dateKey}`,
       textContent: 'Delete',
-    });
-    delBtn.addEventListener('click', async () => {
-      const ok = await askConfirmation({
-        title: 'Delete Diary Entry?',
-        message: `${formatDateNice(dateKey, true)} ka journal entry delete karein?`,
-        confirmLabel: 'Delete',
-      });
-      if (!ok) return;
-      delete state.journalByDate[dateKey];
-      const res = saveState(state);
-      if (res.ok) state = res.state;
-      if (document.getElementById('journal-date-input').value === dateKey) {
-        loadJournalFormForDate(dateKey);
-      }
-      renderJournalHistory();
-      showToast('Diary entry deleted.');
     });
 
     const previewText = entry.summary || entry.topics || entry.codingProgress || 'Saved entry';
@@ -900,37 +898,81 @@ function renderSettingsForm() {
 }
 
 function renderAccountSecuritySettings() {
-  const profile = state.authProfile;
+  const usersList = mergeUsersLists(loadUsersList(), state.usersList || []);
+  state.usersList = usersList;
+  const profile = resolvePreferredAuthProfile(loadActiveUser(), state.authProfile);
+  if (profile) {
+    state.authProfile = profile;
+  }
+
   const badge = document.getElementById('sec-profile-badge');
   const summary = document.getElementById('sec-profile-summary');
   const autoLockCb = document.getElementById('set-auto-lock');
   const nameInput = document.getElementById('sec-display-name');
   const userInput = document.getElementById('sec-username');
   const lockHeaderBtn = document.getElementById('header-lock-btn');
+  const headerUserBadge = document.getElementById('header-user-badge');
+  const headerUserName = document.getElementById('header-user-name');
+  const switchSelect = document.getElementById('sec-switch-user-select');
 
   if (lockHeaderBtn) {
-    lockHeaderBtn.hidden = !profile;
+    lockHeaderBtn.hidden = usersList.length === 0 && !profile;
+  }
+
+  if (headerUserBadge && headerUserName) {
+    if (profile) {
+      headerUserBadge.hidden = false;
+      headerUserName.textContent =
+        profile.displayName && profile.displayName.toLowerCase() !== profile.username.toLowerCase()
+          ? `${profile.displayName} (@${profile.username})`
+          : `@${profile.username}`;
+    } else {
+      headerUserBadge.hidden = true;
+      headerUserName.textContent = '';
+    }
+  }
+
+  if (switchSelect) {
+    if (usersList.length === 0) {
+      switchSelect.replaceChildren(el('option', { value: '', textContent: 'No saved users yet' }));
+      switchSelect.disabled = true;
+    } else {
+      switchSelect.disabled = false;
+      const opts = usersList.map((u) =>
+        el('option', { value: u.username, textContent: `${u.displayName} (@${u.username})` })
+      );
+      switchSelect.replaceChildren(...opts);
+      if (profile && findUserByUsername(usersList, profile.username)) {
+        switchSelect.value = findUserByUsername(usersList, profile.username).username;
+      }
+    }
   }
 
   if (!profile) {
-    if (badge) badge.textContent = 'No Profile';
-    if (summary) summary.textContent = 'Lock screen par offline profile create karein.';
+    if (badge) badge.textContent = usersList.length > 0 ? `${usersList.length} Saved` : 'No Profile';
+    if (summary) {
+      summary.textContent = usersList.length > 0
+        ? `${usersList.length} offline accounts saved hain. Switch User ya Lock screen se sign in karein.`
+        : 'Lock screen par apna offline account create karein.';
+    }
     if (autoLockCb) autoLockCb.checked = true;
     return;
   }
 
-  if (badge) badge.textContent = `@${profile.username}`;
+  if (badge) badge.textContent = `${profile.displayName} (@${profile.username})`;
   if (summary) {
-    summary.textContent = `Logged in as ${profile.displayName} (@${profile.username}) • Offline SHA-256 protected`;
+    summary.textContent = `Logged in as ${profile.displayName} (@${profile.username}) • ${usersList.length} saved ${usersList.length === 1 ? 'account' : 'accounts'} on device`;
   }
-  if (autoLockCb) autoLockCb.checked = profile.autoLockOnOpen !== false;
+  if (autoLockCb) autoLockCb.checked = profile.autoLock !== false && profile.autoLockOnOpen !== false;
   if (nameInput && document.activeElement !== nameInput) nameInput.value = profile.displayName || '';
   if (userInput && document.activeElement !== userInput) userInput.value = profile.username || '';
 }
 
-// Offline Auth Lock Screen UI ko state.authProfile aur dedicated localStorage ke hisaab se sync karta hai
+// Multi-User Offline Auth Lock Screen UI ko sync karta hai (Login vs Create New User toggle ke saath)
 function syncAuthUI(forcedSubMode = null) {
-  const effectiveProfile = resolvePreferredAuthProfile(loadOfflineAuthProfile(), state.authProfile);
+  const usersList = mergeUsersLists(loadUsersList(), state.usersList || []);
+  state.usersList = usersList;
+  const effectiveProfile = resolvePreferredAuthProfile(loadActiveUser(), state.authProfile);
   if (effectiveProfile) {
     state.authProfile = effectiveProfile;
   }
@@ -940,13 +982,21 @@ function syncAuthUI(forcedSubMode = null) {
   const setupForm = document.getElementById('auth-setup-form');
   const loginForm = document.getElementById('auth-login-form');
   const resetForm = document.getElementById('auth-reset-form');
+  const modeTabs = document.getElementById('auth-mode-tabs');
+  const tabLogin = document.getElementById('auth-tab-login');
+  const tabSignup = document.getElementById('auth-tab-signup');
+  const savedUserWrap = document.getElementById('auth-saved-user-wrap');
+  const userSelect = document.getElementById('auth-user-select');
+  const loginCancelBtn = document.getElementById('auth-login-cancel-btn');
+  const setupCancelBtn = document.getElementById('auth-setup-cancel-btn');
   const heading = document.getElementById('auth-heading');
   const subtitle = document.getElementById('auth-subtitle');
 
   renderAccountSecuritySettings();
 
-  const locked = isAppLocked(state.authProfile);
-  if (!locked) {
+  const locked = isAppLocked(state.authProfile, usersList);
+  if (!locked && !overlayIntentionalOpen) {
+    authDisplayMode = null;
     overlay.hidden = true;
     appShell.removeAttribute('inert');
     return;
@@ -959,34 +1009,77 @@ function syncAuthUI(forcedSubMode = null) {
   document.getElementById('auth-login-error').hidden = true;
   document.getElementById('auth-reset-error').hidden = true;
 
-  if (!state.authProfile) {
-    heading.textContent = 'Create Offline Profile';
-    subtitle.textContent = '100% offline SHA-256 lock setup karein (internet ke bina bhi chalega)';
-    setupForm.hidden = false;
-    loginForm.hidden = true;
-    resetForm.hidden = true;
-    return;
+  if (forcedSubMode) {
+    authDisplayMode = forcedSubMode;
+  } else if (!authDisplayMode) {
+    authDisplayMode = usersList.length === 0 ? 'setup' : 'login';
   }
 
-  if (forcedSubMode === 'reset') {
+  const canCancel = overlayIntentionalOpen && !locked;
+  if (loginCancelBtn) loginCancelBtn.hidden = !canCancel;
+  if (setupCancelBtn) setupCancelBtn.hidden = !canCancel;
+
+  // Saved users dropdown ko populate karein
+  if (savedUserWrap && userSelect) {
+    if (usersList.length > 0) {
+      savedUserWrap.hidden = false;
+      const options = usersList.map((u) =>
+        el('option', { value: u.username, textContent: `${u.displayName} (@${u.username})` })
+      );
+      const prevVal = userSelect.value;
+      userSelect.replaceChildren(...options);
+      const preferred =
+        (prevVal && findUserByUsername(usersList, prevVal)?.username) ||
+        (state.authProfile && findUserByUsername(usersList, state.authProfile.username)?.username) ||
+        usersList[0].username;
+      userSelect.value = preferred;
+    } else {
+      savedUserWrap.hidden = true;
+      userSelect.replaceChildren();
+    }
+  }
+
+  const isReset = authDisplayMode === 'reset';
+  const isSetup = authDisplayMode === 'setup';
+  if (modeTabs) modeTabs.hidden = isReset;
+  if (tabLogin) tabLogin.setAttribute('aria-pressed', !isSetup && !isReset ? 'true' : 'false');
+  if (tabSignup) tabSignup.setAttribute('aria-pressed', isSetup ? 'true' : 'false');
+
+  if (isReset) {
     heading.textContent = 'Recover Offline Password';
-    subtitle.textContent = `Account @${state.authProfile.username} ke liye 4-Digit Recovery PIN enter karein`;
+    subtitle.textContent = 'Saved account ke liye Username aur 4-Digit Recovery PIN enter karein';
     setupForm.hidden = true;
     loginForm.hidden = true;
     resetForm.hidden = false;
     return;
   }
 
-  heading.textContent = 'Command Center Locked';
-  subtitle.textContent = `Welcome back, ${state.authProfile.displayName}. Continue karne ke liye sign in karein.`;
+  if (isSetup) {
+    heading.textContent = usersList.length === 0 ? 'Create Offline Profile' : 'Create New User';
+    subtitle.textContent = '100% offline multi-user SHA-256 lock (internet ke bina bhi chalega)';
+    setupForm.hidden = false;
+    loginForm.hidden = true;
+    resetForm.hidden = true;
+    return;
+  }
+
+  const loginUserInput = document.getElementById('auth-login-username');
+  if (loginUserInput) {
+    if (!loginUserInput.value.trim() && usersList.length > 0) {
+      loginUserInput.value = userSelect?.value || state.authProfile?.username || usersList[0].username;
+    }
+  }
+  const selectedUser = findUserByUsername(usersList, loginUserInput?.value) || state.authProfile;
+
+  heading.textContent = 'Command Center Login';
+  subtitle.textContent = selectedUser
+    ? `Sign in as ${selectedUser.displayName} (@${selectedUser.username}) ya doosra user chunein.`
+    : usersList.length === 0
+      ? 'Abhi koi user saved nahi hai. Pehle "Create New User" par profile banayein.'
+      : 'Continue karne ke liye apna username aur password enter karein.';
   setupForm.hidden = true;
   loginForm.hidden = false;
   resetForm.hidden = true;
-
-  const loginUserInput = document.getElementById('auth-login-username');
-  if (loginUserInput && !loginUserInput.value) {
-    loginUserInput.value = state.authProfile.username;
-  }
 }
 
 function updateLockedTimerBanner(snap) {
@@ -1074,35 +1167,45 @@ async function triggerAutoSync(showFeedback = false) {
   }
 }
 
-// Startup aur internet reconnect par automatic 2-way background sync chalata hai
-async function performTwoWayBackgroundSync(showFeedback = false) {
+// Startup aur internet reconnect par non-looping 2-way background sync chalata hai
+async function performTwoWayBackgroundSync(
+  showFeedback = false,
+  { autoRestoreOnce = false, forceRestore = false } = {}
+) {
   updateSyncStatusUI();
   if (!navigator.onLine || !isScriptUrlConfigured(state.settings.scriptUrl)) {
     return;
   }
 
-  // Pehle pending syncQueue flush karega, phir empty hone par cloud se latest state pull karega
-  const result = await runTwoWaySync(state.settings.scriptUrl, updateSyncStatusUI);
+  // Pehle pending syncQueue flush karega; autoRestoreOnce par ?action=restore page load me sirf 1 baar chalega
+  const result = await runTwoWaySync(state.settings.scriptUrl, updateSyncStatusUI, {
+    autoRestoreOnce,
+    forceRestore,
+  });
 
   if (result.ok && result.restored && result.state) {
-    // Cloud restore ke dauran local valid authProfile ko kabhi null/missing se overwrite na hone dein
-    const localAuth = resolvePreferredAuthProfile(loadOfflineAuthProfile(), state.authProfile);
-    const mergedResultState = {
+    // Cloud restore ke dauran local cds_bca_users_list aur active user ko kabhi wipe na hone dein
+    const localUsers = mergeUsersLists(loadUsersList(), state.usersList || []);
+    const mergedUsers = mergeUsersLists(localUsers, result.state.usersList || []);
+    const localAuth = resolvePreferredAuthProfile(loadActiveUser(), state.authProfile);
+    const preferredActive = resolvePreferredAuthProfile(localAuth, result.state.authProfile);
+
+    const candidateMerged = normalizeState({
       ...result.state,
-      authProfile: resolvePreferredAuthProfile(localAuth, result.state.authProfile),
-    };
-    const changed = JSON.stringify(mergedResultState) !== JSON.stringify(state);
-    if (changed) {
-      const saved = saveState(mergedResultState);
+      usersList: mergedUsers,
+      authProfile: preferredActive,
+    });
+    const canonicalCurrent = normalizeState(state);
+
+    if (JSON.stringify(candidateMerged) !== JSON.stringify(canonicalCurrent)) {
+      const saved = saveState(candidateMerged);
       if (saved.ok) {
         state = saved.state;
       }
 
-      // Agar user settings URL edit nahi kar raha hai toh settings form bhi refresh karein
       if (document.activeElement?.id !== 'set-script-url') {
         renderSettingsForm();
       }
-      // Agar user journal me abhi unsaved text type nahi kar raha hai toh diary reload karein
       const diaryStatus = document.getElementById('journal-save-status')?.textContent;
       if (diaryStatus !== 'Unsaved changes') {
         const jDate = document.getElementById('journal-date-input')?.value || getLocalDateKey();
@@ -1187,6 +1290,9 @@ function registerServiceWorker() {
 }
 
 function setupEventListeners() {
+  if (listenersReady) return;
+  listenersReady = true;
+
   installDialogLightDismissFallback();
 
   // Navigation buttons
@@ -1205,6 +1311,110 @@ function setupEventListeners() {
     });
   });
 
+  // List event delegation (re-render par duplicate listeners avoid karne ke liye)
+  const handleSessionDeleteClick = async (e) => {
+    const btn = e.target.closest('button[data-action="delete-session"]');
+    if (!btn) return;
+    const id = btn.getAttribute('data-id');
+    const sessionObj = state.sessions.find((item) => item.id === id);
+    if (!sessionObj) return;
+    const ok = await askConfirmation({
+      title: 'Delete Session?',
+      message: `${sessionObj.subCategory} (${formatHoursMinutes(sessionObj.durationMs)}) on ${formatDateNice(sessionObj.date)} delete karein?`,
+      confirmLabel: 'Delete',
+    });
+    if (!ok) return;
+    state.sessions = state.sessions.filter((item) => item.id !== id);
+    const res = saveState(state);
+    if (res.ok) state = res.state;
+    showToast('Session deleted.');
+    renderAll(true);
+  };
+  document.getElementById('recent-sessions-list').addEventListener('click', handleSessionDeleteClick);
+  document.getElementById('bca-sessions-list').addEventListener('click', handleSessionDeleteClick);
+
+  document.getElementById('recent-runs-list').addEventListener('click', async (e) => {
+    const btn = e.target.closest('button[data-action="delete-run"]');
+    if (!btn) return;
+    const id = btn.getAttribute('data-id');
+    const run = state.runs.find((r) => r.id === id);
+    if (!run) return;
+    const ok = await askConfirmation({
+      title: 'Delete Run Record?',
+      message: `${run.distanceKm} km (${formatDurationHMS(run.durationMs)}) record delete karein?`,
+      confirmLabel: 'Delete',
+    });
+    if (!ok) return;
+    state.runs = state.runs.filter((r) => r.id !== id);
+    const res = saveState(state);
+    if (res.ok) state = res.state;
+    showToast('Run deleted.');
+    renderAll(true);
+  });
+
+  document.getElementById('ssb-notes-list').addEventListener('click', async (e) => {
+    const btn = e.target.closest('button[data-action="delete-ssb"]');
+    if (!btn) return;
+    const id = btn.getAttribute('data-id');
+    const ok = await askConfirmation({
+      title: 'Delete SSB Note?',
+      message: 'Kya aap ye SSB note delete karna chahte hain?',
+      confirmLabel: 'Delete',
+    });
+    if (!ok) return;
+    state.ssbNotes = state.ssbNotes.filter((n) => n.id !== id);
+    const res = saveState(state);
+    if (res.ok) state = res.state;
+    showToast('SSB note deleted.');
+    renderSsbNotes();
+  });
+
+  document.getElementById('bca-subjects-list').addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-action="remove-subject"]');
+    if (!btn) return;
+    const sub = btn.getAttribute('data-sub');
+    if (!sub) return;
+    if (state.bcaSubjects.length <= 1) {
+      showToast('Kam se kam 1 subject hona zaroori hai.');
+      return;
+    }
+    state.bcaSubjects = state.bcaSubjects.filter((s) => s !== sub);
+    const res = saveState(state);
+    if (res.ok) state = res.state;
+    renderBcaSubjects();
+    showToast(`${sub} removed.`);
+  });
+
+  document.getElementById('journal-history-list').addEventListener('click', async (e) => {
+    const editBtn = e.target.closest('button[data-action="edit-journal"]');
+    if (editBtn) {
+      const dateKey = editBtn.getAttribute('data-date');
+      if (!dateKey) return;
+      document.getElementById('journal-date-input').value = dateKey;
+      loadJournalFormForDate(dateKey);
+      document.getElementById('journal-summary').focus();
+      return;
+    }
+    const delBtn = e.target.closest('button[data-action="delete-journal"]');
+    if (!delBtn) return;
+    const dateKey = delBtn.getAttribute('data-date');
+    if (!dateKey) return;
+    const ok = await askConfirmation({
+      title: 'Delete Diary Entry?',
+      message: `${formatDateNice(dateKey, true)} ka journal entry delete karein?`,
+      confirmLabel: 'Delete',
+    });
+    if (!ok) return;
+    delete state.journalByDate[dateKey];
+    const res = saveState(state);
+    if (res.ok) state = res.state;
+    if (document.getElementById('journal-date-input').value === dateKey) {
+      loadJournalFormForDate(dateKey);
+    }
+    renderJournalHistory();
+    showToast('Diary entry deleted.');
+  });
+
   // Show/Hide Password Toggle Buttons
   document.querySelectorAll('.pw-toggle-btn').forEach((btn) => {
     btn.addEventListener('click', () => {
@@ -1220,7 +1430,9 @@ function setupEventListeners() {
 
   // Lock Button in Header & Settings
   const triggerLock = () => {
-    if (!state.authProfile) return;
+    if (!state.authProfile && state.usersList.length === 0) return;
+    overlayIntentionalOpen = false;
+    authDisplayMode = 'login';
     markSessionLocked();
     syncAuthUI('login');
     document.getElementById('auth-login-password').value = '';
@@ -1229,7 +1441,56 @@ function setupEventListeners() {
   document.getElementById('header-lock-btn').addEventListener('click', triggerLock);
   document.getElementById('settings-lock-now-btn').addEventListener('click', triggerLock);
 
-  // Offline Profile Creation Form
+  // Switch User & Add New User buttons inside Settings
+  document.getElementById('sec-switch-user-btn').addEventListener('click', () => {
+    const chosenUsername = document.getElementById('sec-switch-user-select')?.value;
+    overlayIntentionalOpen = true;
+    authDisplayMode = 'login';
+    document.getElementById('auth-login-username').value = chosenUsername || state.authProfile?.username || '';
+    document.getElementById('auth-login-password').value = '';
+    syncAuthUI('login');
+    document.getElementById('auth-login-password').focus();
+  });
+
+  document.getElementById('sec-add-user-btn').addEventListener('click', () => {
+    overlayIntentionalOpen = true;
+    authDisplayMode = 'setup';
+    syncAuthUI('setup');
+    document.getElementById('auth-setup-name').focus();
+  });
+
+  // Lock/Login Overlay Mode Switch Tabs & Cancel Controls
+  document.getElementById('auth-tab-login').addEventListener('click', () => {
+    authDisplayMode = 'login';
+    syncAuthUI('login');
+    document.getElementById('auth-login-password').focus();
+  });
+
+  document.getElementById('auth-tab-signup').addEventListener('click', () => {
+    authDisplayMode = 'setup';
+    syncAuthUI('setup');
+    document.getElementById('auth-setup-name').focus();
+  });
+
+  const closeOptionalOverlay = () => {
+    overlayIntentionalOpen = false;
+    authDisplayMode = null;
+    syncAuthUI();
+  };
+  document.getElementById('auth-login-cancel-btn').addEventListener('click', closeOptionalOverlay);
+  document.getElementById('auth-setup-cancel-btn').addEventListener('click', closeOptionalOverlay);
+
+  // Saved Users Quick-Select Dropdown on Login Screen
+  document.getElementById('auth-user-select').addEventListener('change', (e) => {
+    const selectedUsername = e.target.value;
+    document.getElementById('auth-login-username').value = selectedUsername;
+    document.getElementById('auth-login-password').value = '';
+    document.getElementById('auth-login-error').hidden = true;
+    syncAuthUI('login');
+    document.getElementById('auth-login-password').focus();
+  });
+
+  // Offline Multi-User Registration Form
   const setupFormEl = document.getElementById('auth-setup-form');
   let setupInProgress = false;
   setupFormEl.addEventListener('submit', async (e) => {
@@ -1254,27 +1515,30 @@ function setupEventListeners() {
     setupInProgress = true;
     if (submitBtn) submitBtn.disabled = true;
     try {
-      const profile = await createAndPersistAuthProfile({
+      const { user, usersList } = await registerUserOffline({
         displayName,
         username,
         password,
         recoveryPin,
-        autoLockOnOpen: true,
+        autoLock: true,
       });
-      state.authProfile = profile;
+      state.usersList = usersList;
+      state.authProfile = user;
       const res = saveState(state);
       if (res.ok) state = res.state;
-      markSessionUnlocked(profile.autoLockOnOpen);
+      overlayIntentionalOpen = false;
+      authDisplayMode = null;
+      markSessionUnlocked(user.autoLock !== false);
       e.target.reset();
       syncAuthUI();
 
-      // Naya offline authProfile turant Google Sheet ke Full_Backup_Snapshot me sync karne ke liye queue/push karein
-      enqueueSyncItem(buildBackupSnapshotPayload(state, 'PROFILE_CREATED'));
+      // Naye multi-user snapshot ko Google Sheet Full_Backup_Snapshot me push karein
+      enqueueSyncItem(buildBackupSnapshotPayload(state, 'USER_REGISTERED'));
       triggerAutoSync(false);
 
-      showToast(`Profile created! Welcome, ${profile.displayName}`);
+      showToast(`User created! Welcome, ${user.displayName} (@${user.username})`);
     } catch (err) {
-      errEl.textContent = err.message || 'Profile create nahi ho saki.';
+      errEl.textContent = err.message || 'User account create nahi ho saka.';
       errEl.hidden = false;
     } finally {
       setupInProgress = false;
@@ -1282,35 +1546,56 @@ function setupEventListeners() {
     }
   });
 
-  // Offline Login Form
-  document.getElementById('auth-login-form').addEventListener('submit', async (e) => {
+  // Offline Multi-User Login Form
+  const loginFormEl = document.getElementById('auth-login-form');
+  let loginInProgress = false;
+  loginFormEl.addEventListener('submit', async (e) => {
     e.preventDefault();
+    if (loginInProgress) return;
     const errEl = document.getElementById('auth-login-error');
+    const submitBtn = loginFormEl.querySelector('button[type="submit"]');
     errEl.hidden = true;
 
     const username = document.getElementById('auth-login-username').value;
     const password = document.getElementById('auth-login-password').value;
 
-    const valid = await verifyCredentials(state.authProfile, username, password);
-    if (!valid) {
-      errEl.textContent = 'Username ya Password galat hai.';
-      errEl.hidden = false;
-      return;
-    }
+    loginInProgress = true;
+    if (submitBtn) submitBtn.disabled = true;
+    try {
+      const res = await authenticateUser(state.usersList, username, password);
+      if (!res.ok) {
+        errEl.textContent = res.error || 'Username ya Password galat hai.';
+        errEl.hidden = false;
+        return;
+      }
 
-    markSessionUnlocked(state.authProfile.autoLockOnOpen !== false);
-    document.getElementById('auth-login-password').value = '';
-    syncAuthUI();
-    showToast(`Unlocked — Jai Hind, ${state.authProfile.displayName}!`);
+      state.authProfile = res.user;
+      state.usersList = loadUsersList();
+      const saved = saveState(state);
+      if (saved.ok) state = saved.state;
+      overlayIntentionalOpen = false;
+      authDisplayMode = null;
+      markSessionUnlocked(res.user.autoLock !== false && res.user.autoLockOnOpen !== false);
+      document.getElementById('auth-login-password').value = '';
+      syncAuthUI();
+      showToast(`Unlocked — Jai Hind, ${res.user.displayName} (@${res.user.username})!`);
+    } finally {
+      loginInProgress = false;
+      if (submitBtn) submitBtn.disabled = false;
+    }
   });
 
   // Forgot Password / PIN Reset Navigation & Submit
   document.getElementById('auth-forgot-btn').addEventListener('click', () => {
+    const typedUser = document.getElementById('auth-login-username').value.trim();
+    document.getElementById('auth-reset-username').value = typedUser || state.authProfile?.username || '';
+    authDisplayMode = 'reset';
     syncAuthUI('reset');
     document.getElementById('auth-reset-pin').focus();
   });
 
   document.getElementById('auth-back-login-btn').addEventListener('click', () => {
+    authDisplayMode = 'login';
     syncAuthUI('login');
     document.getElementById('auth-login-password').focus();
   });
@@ -1320,6 +1605,7 @@ function setupEventListeners() {
     const errEl = document.getElementById('auth-reset-error');
     errEl.hidden = true;
 
+    const resetUser = document.getElementById('auth-reset-username').value;
     const pin = document.getElementById('auth-reset-pin').value;
     const newPassword = document.getElementById('auth-reset-password').value;
     const confirm = document.getElementById('auth-reset-confirm').value;
@@ -1330,22 +1616,26 @@ function setupEventListeners() {
       return;
     }
 
-    const res = await resetPasswordWithPin(state.authProfile, pin, newPassword);
+    const res = await resetUserPasswordWithPin(state.usersList, resetUser, pin, newPassword);
     if (!res.ok) {
       errEl.textContent = res.error;
       errEl.hidden = false;
       return;
     }
 
-    state.authProfile = persistOfflineAuthProfile(res.profile);
+    state.usersList = res.usersList;
+    if (state.authProfile && state.authProfile.username.toLowerCase() === res.profile.username.toLowerCase()) {
+      state.authProfile = res.profile;
+    }
     const saved = saveState(state);
     if (saved.ok) state = saved.state;
     enqueueSyncItem(buildBackupSnapshotPayload(state, 'PASSWORD_RESET'));
     triggerAutoSync(false);
     e.target.reset();
+    authDisplayMode = 'login';
     syncAuthUI('login');
-    document.getElementById('auth-login-username').value = state.authProfile.username;
-    showToast('Password reset successful! Naye password se sign in karein.');
+    document.getElementById('auth-login-username').value = res.profile.username;
+    showToast(`Password reset successful for @${res.profile.username}! Naye password se sign in karein.`);
   });
 
   // Settings: Auto-Lock Toggle & Update Username/Password Form
@@ -1356,6 +1646,7 @@ function setupEventListeners() {
     state.authProfile.autoLockOnOpen = enabled;
     state.authProfile.updatedAt = Date.now();
     state.authProfile = persistOfflineAuthProfile(state.authProfile);
+    state.usersList = loadUsersList();
     const res = saveState(state);
     if (res.ok) state = res.state;
     markSessionUnlocked(enabled);
@@ -1367,7 +1658,7 @@ function setupEventListeners() {
   document.getElementById('account-security-form').addEventListener('submit', async (e) => {
     e.preventDefault();
     if (!state.authProfile) {
-      showToast('Pehle lock screen se offline profile create karein.');
+      showToast('Pehle lock screen se user account create karein.');
       return;
     }
 
@@ -1387,7 +1678,8 @@ function setupEventListeners() {
       return;
     }
 
-    state.authProfile = persistOfflineAuthProfile(res.profile);
+    state.authProfile = res.profile;
+    state.usersList = res.usersList || loadUsersList();
     const saved = saveState(state);
     if (saved.ok) state = saved.state;
     enqueueSyncItem(buildBackupSnapshotPayload(state, 'SECURITY_PROFILE_UPDATED'));
@@ -1395,7 +1687,7 @@ function setupEventListeners() {
     document.getElementById('sec-current-password').value = '';
     document.getElementById('sec-new-password').value = '';
     renderAccountSecuritySettings();
-    showToast('Account & security profile updated!');
+    showToast(`Updated profile: ${state.authProfile.displayName} (@${state.authProfile.username})`);
   });
 
   // Global Sticky Timer Controls
@@ -1542,7 +1834,7 @@ function setupEventListeners() {
     commitCurrentTimer('', getSelectedDistance());
   });
 
-  // Physical Reps Counter
+  // Physical Reps Counter (debounced localStorage write)
   document.querySelectorAll('.js-rep-btn').forEach((btn) => {
     btn.addEventListener('click', () => {
       const type = btn.getAttribute('data-type');
@@ -1551,13 +1843,13 @@ function setupEventListeners() {
       const curr = state.repsByDate[todayKey] || { pushups: 0, pullups: 0, situps: 0 };
       curr[type] = Math.max(0, (curr[type] || 0) + delta);
       state.repsByDate[todayKey] = curr;
-      const res = saveState(state);
-      if (res.ok) state = res.state;
       renderReps();
+      saveStateDebounced(state, 250);
     });
   });
 
   document.getElementById('save-reps-btn').addEventListener('click', () => {
+    flushPendingStateSave();
     const todayKey = getLocalDateKey();
     const reps = state.repsByDate[todayKey] || { pushups: 0, pullups: 0, situps: 0 };
     const res = saveState(state);
@@ -1733,7 +2025,7 @@ function setupEventListeners() {
   syncNowBtn.addEventListener('click', async () => {
     syncNowBtn.disabled = true;
     try {
-      await performTwoWayBackgroundSync(true);
+      await performTwoWayBackgroundSync(true, { autoRestoreOnce: false, forceRestore: true });
     } finally {
       syncNowBtn.disabled = false;
     }
@@ -1764,9 +2056,11 @@ function setupEventListeners() {
       });
       if (!ok) return;
 
-      const prevAuth = state.authProfile;
+      const localUsers = mergeUsersLists(loadUsersList(), state.usersList || []);
+      const prevAuth = resolvePreferredAuthProfile(loadActiveUser(), state.authProfile);
       state = result.state;
-      if (!state.authProfile && prevAuth) state.authProfile = prevAuth;
+      state.usersList = mergeUsersLists(localUsers, state.usersList || []);
+      state.authProfile = resolvePreferredAuthProfile(prevAuth, state.authProfile);
       const saved = saveState(state);
       if (saved.ok) state = saved.state;
       renderSettingsForm();
@@ -1782,6 +2076,7 @@ function setupEventListeners() {
 
   // Export Backup (JSON)
   document.getElementById('export-backup-btn').addEventListener('click', () => {
+    flushPendingStateSave();
     const jsonStr = exportBackupJson(state);
     const blob = new Blob([jsonStr], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
@@ -1816,9 +2111,11 @@ function setupEventListeners() {
       });
       if (!ok) return;
 
-      const prevAuth = state.authProfile;
+      const localUsers = mergeUsersLists(loadUsersList(), state.usersList || []);
+      const prevAuth = resolvePreferredAuthProfile(loadActiveUser(), state.authProfile);
       state = parsed.state;
-      if (!state.authProfile && prevAuth) state.authProfile = prevAuth;
+      state.usersList = mergeUsersLists(localUsers, state.usersList || []);
+      state.authProfile = resolvePreferredAuthProfile(prevAuth, state.authProfile);
       const res = saveState(state);
       if (res.ok) state = res.state;
       renderSettingsForm();
@@ -1835,7 +2132,7 @@ function setupEventListeners() {
   document.getElementById('reset-all-btn').addEventListener('click', async () => {
     const ok = await askConfirmation({
       title: 'Reset Everything?',
-      message: 'Isse saara local data hamesha ke liye delete ho jayega. Pehle JSON backup export karna na bhoolein!',
+      message: 'Isse saara local data aur sabhi saved users hamesha ke liye delete ho jayenge. Pehle JSON backup export karna na bhoolein!',
       confirmLabel: 'Yes, Reset All',
     });
     if (!ok) return;
@@ -1843,17 +2140,21 @@ function setupEventListeners() {
     timer.discard();
     clearLockSessionFlags();
     clearOfflineAuthProfile();
+    resetSyncSessionGuards();
+    overlayIntentionalOpen = false;
+    authDisplayMode = 'setup';
     state = structuredClone(DEFAULT_STATE);
     saveState(state, { allowClearAuth: true });
     saveSyncQueue([]);
     document.getElementById('auth-login-username').value = '';
     document.getElementById('auth-login-password').value = '';
+    document.getElementById('auth-reset-username').value = '';
     document.getElementById('sec-display-name').value = '';
     document.getElementById('sec-username').value = '';
     renderSettingsForm();
     loadJournalFormForDate(getLocalDateKey());
     renderAll(true);
-    syncAuthUI();
+    syncAuthUI('setup');
     showToast('All local data cleared.');
   });
 
@@ -1876,22 +2177,37 @@ function setupEventListeners() {
     deferredInstallPrompt = null;
   });
 
-  // Visibility / Resume / Resize listeners
+  // Visibility / Resume / Online / Resize listeners (non-looping, debounced)
   document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') {
+      flushPendingStateSave();
+      return;
+    }
     if (document.visibilityState === 'visible') {
-      timer.rolloverMidnightIfNeeded();
+      const rolledOver = timer.rolloverMidnightIfNeeded();
+      updateLiveTimersAndStats(rolledOver);
+    }
+  });
+
+  window.addEventListener('pagehide', () => {
+    flushPendingStateSave();
+  });
+
+  window.addEventListener('focus', () => {
+    if (timer.rolloverMidnightIfNeeded()) {
       updateLiveTimersAndStats(true);
     }
   });
 
-  window.addEventListener('focus', () => {
-    timer.rolloverMidnightIfNeeded();
-    updateLiveTimersAndStats(false);
-  });
-
   window.addEventListener('online', () => {
     updateSyncStatusUI();
-    performTwoWayBackgroundSync(true);
+    const now = Date.now();
+    // Initial boot ke 2.5s ke andar duplicate online event aur rapid reconnect loops ignore karein
+    if (now - bootTimestampMs < 2500 || now - lastOnlineSyncAt < 3000) {
+      return;
+    }
+    lastOnlineSyncAt = now;
+    performTwoWayBackgroundSync(true, { autoRestoreOnce: true });
   });
   window.addEventListener('offline', updateSyncStatusUI);
 
@@ -1899,15 +2215,17 @@ function setupEventListeners() {
   window.addEventListener('resize', () => {
     clearTimeout(resizeTimerId);
     resizeTimerId = setTimeout(() => {
-      if (activeView === 'dashboard') updateLiveTimersAndStats(true);
+      if (activeView === 'dashboard') updateTelemetryNumbersOnly(true);
     }, 150);
   });
 }
 
-// App Boot: DOMContentLoaded par local UI render karke 2-way background sync chalata hai
+// App Boot: DOMContentLoaded par local UI render karke ek baar 2-way background sync chalata hai
 function initApp() {
-  timer.subscribe(() => {
-    updateLiveTimersAndStats(false);
+  bootTimestampMs = Date.now();
+  timer.subscribeTick(onTimerTick);
+  timer.subscribeState(() => {
+    updateLiveTimersAndStats(activeView === 'dashboard');
   });
 
   updateSyncStatusUI();
@@ -1915,7 +2233,7 @@ function initApp() {
   setupEventListeners();
   renderAll(true);
   syncAuthUI();
-  performTwoWayBackgroundSync(false);
+  performTwoWayBackgroundSync(false, { autoRestoreOnce: true });
 }
 
 if (document.readyState === 'loading') {
