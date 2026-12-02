@@ -257,9 +257,9 @@
 
   .nav-list {
     display: grid;
-    grid-template-columns: repeat(5, 1fr);
-    gap: 0.25rem;
-    padding: 0.35rem 0.35rem;
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+    gap: 0.15rem;
+    padding: 0.3rem 0.25rem;
   }
 
   .nav-btn {
@@ -267,19 +267,29 @@
     flex-direction: column;
     align-items: center;
     justify-content: center;
-    gap: 0.2rem;
+    gap: 0.18rem;
     width: 100%;
+    min-width: 0;
     min-block-size: 48px;
-    padding: 0.35rem 0.25rem;
+    padding: 0.32rem 0.1rem;
     border: 1px solid transparent;
     border-radius: var(--radius-sm);
     background: transparent;
     color: var(--text-muted);
     font: inherit;
-    font-size: 0.72rem;
+    font-size: clamp(0.6rem, 2.5vw, 0.72rem);
+    line-height: 1.15;
     font-weight: 600;
+    white-space: nowrap;
     cursor: pointer;
     transition: background-color 0.15s ease, color 0.15s ease;
+  }
+
+  @media (max-width: 440px) {
+    .nav-btn .nav-icon {
+      width: 19px;
+      height: 19px;
+    }
   }
 
   .nav-btn:hover:not([aria-current="page"]) {
@@ -867,14 +877,183 @@
 
   .rep-meta {
     display: flex;
+    flex-wrap: wrap;
     justify-content: space-between;
     align-items: center;
+    gap: 0.4rem;
+  }
+
+  .rep-bench-hint {
+    display: block;
+    font-size: 0.76rem;
+    color: var(--text-muted);
+  }
+
+  .rep-status-wrap {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.45rem;
+    flex-wrap: wrap;
   }
 
   .rep-count {
     font-variant-numeric: tabular-nums;
     font-weight: 700;
     color: #fed7aa;
+  }
+
+  /* Army BPET/PPT Performance Grade Pills */
+  .grade-pill {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 0.22rem 0.6rem;
+    border-radius: 999px;
+    font-size: 0.72rem;
+    font-weight: 800;
+    letter-spacing: 0.03em;
+    max-width: 100%;
+    white-space: normal;
+    text-align: center;
+    overflow-wrap: break-word;
+  }
+
+  .grade-excellent {
+    background: rgb(34 197 94 / 0.22);
+    color: #86efac;
+    border: 1px solid rgb(34 197 94 / 0.55);
+  }
+
+  .grade-good {
+    background: rgb(56 189 248 / 0.22);
+    color: #bae6fd;
+    border: 1px solid rgb(56 189 248 / 0.55);
+  }
+
+  .grade-pass {
+    background: rgb(251 191 36 / 0.2);
+    color: #fde68a;
+    border: 1px solid rgb(251 191 36 / 0.5);
+  }
+
+  .grade-practice {
+    background: rgb(248 113 113 / 0.2);
+    color: #fecaca;
+    border: 1px solid rgb(248 113 113 / 0.5);
+  }
+
+  .grade-muted {
+    background: rgb(148 163 184 / 0.16);
+    color: var(--text-secondary);
+    border: 1px solid var(--border-subtle);
+  }
+
+  /* SSB GTO Checklist */
+  .gto-checklist {
+    display: flex;
+    flex-direction: column;
+    gap: 0.45rem;
+  }
+
+  .gto-check-row {
+    display: flex;
+    align-items: center;
+    gap: 0.65rem;
+    min-block-size: 48px;
+    padding: 0.5rem 0.75rem;
+    border-radius: var(--radius-sm);
+    border: 1px solid rgb(100 116 139 / 0.35);
+    background: rgb(15 23 42 / 0.55);
+    font-weight: 600;
+    cursor: pointer;
+  }
+
+  .gto-check-row input[type="checkbox"] {
+    width: 1.25rem;
+    height: 1.25rem;
+    flex-shrink: 0;
+  }
+
+  /* Live Aaj Ki Summary & Expandable Diary Feed */
+  .summary-card {
+    border-color: rgb(34 197 94 / 0.4);
+  }
+
+  .summary-box {
+    display: flex;
+    flex-direction: column;
+    gap: 0.45rem;
+    padding: 0.85rem;
+    border-radius: var(--radius-sm);
+    background: var(--bg-input);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .summary-line {
+    font-size: 0.88rem;
+    color: var(--text-secondary);
+    overflow-wrap: break-word;
+  }
+
+  .diary-accordion {
+    display: flex;
+    flex-direction: column;
+    gap: 0.6rem;
+  }
+
+  .diary-item {
+    border-radius: var(--radius-sm);
+    border: 1px solid rgb(100 116 139 / 0.35);
+    background: rgb(15 23 42 / 0.68);
+  }
+
+  .diary-summary {
+    list-style: none;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+    padding: 0.75rem 0.85rem;
+    min-block-size: 48px;
+    cursor: pointer;
+    font-weight: 700;
+  }
+
+  .diary-summary::-webkit-details-marker {
+    display: none;
+  }
+
+  .diary-summary-label {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.45rem;
+  }
+
+  .diary-summary-label::before {
+    content: "▸";
+    display: inline-block;
+    color: var(--accent-bca);
+    transition: transform 0.2s ease;
+  }
+
+  .diary-item[open] > .diary-summary .diary-summary-label::before {
+    transform: rotate(90deg);
+  }
+
+  .diary-body {
+    padding: 0 0.85rem 0.85rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.5rem;
+    border-block-start: 1px solid rgb(100 116 139 / 0.25);
+  }
+
+  .diary-pre {
+    white-space: pre-wrap;
+    font-size: 0.86rem;
+    color: var(--text-secondary);
+    overflow-wrap: break-word;
   }
 
   .rep-btns {

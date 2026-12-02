@@ -84,13 +84,14 @@ export function buildSessionLogPayload(session, fullState) {
   };
 }
 
-export function buildFitnessLogPayload({ date, activity, value, runTime = '', laps = [] }, fullState) {
+export function buildFitnessLogPayload({ date, activity, value, grade = '', runTime = '', laps = [] }, fullState) {
   return {
     type: 'FITNESS_LOG',
     data: {
       date,
       activity,
       value,
+      grade,
       runTime,
       laps,
     },
@@ -98,12 +99,20 @@ export function buildFitnessLogPayload({ date, activity, value, runTime = '', la
   };
 }
 
-export function buildJournalLogPayload({ date, summary = '', ssbNotes = '' }, fullState) {
+export function buildJournalLogPayload({ date, josh = '', summary = '', personalDiary = '', ssbNotes = '' }, fullState) {
+  const combinedSummary = [
+    josh ? `Josh: ${josh}` : '',
+    summary ? `Summary: ${summary}` : '',
+    personalDiary ? `Personal Diary: ${personalDiary}` : '',
+  ].filter(Boolean).join(' | ');
+
   return {
     type: 'JOURNAL_LOG',
     data: {
       date,
-      summary,
+      josh,
+      summary: combinedSummary || summary,
+      personalDiary,
       ssbNotes,
     },
     fullBackup: fullState,
@@ -337,7 +346,7 @@ export async function restoreFromGoogleSheet(scriptUrl) {
     const hasKnownKeys =
       rawCandidate &&
       typeof rawCandidate === 'object' &&
-      ['authProfile', 'usersList', 'settings', 'sessions', 'runs', 'repsByDate', 'ssbNotes', 'journalByDate', 'bcaSubjects'].some(
+      ['authProfile', 'usersList', 'settings', 'sessions', 'runs', 'repsByDate', 'gtoByDate', 'ssbNotes', 'journalByDate', 'bcaSubjects'].some(
         (k) => k in rawCandidate
       );
 

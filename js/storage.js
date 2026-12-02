@@ -16,6 +16,163 @@ export const DEFAULT_BCA_SUBJECTS = [
   'Computer Networks',
 ];
 
+export const DEFAULT_JOSH_LEVEL = 'High Josh 🔥';
+
+export const ARMY_RUN_STANDARDS = {
+  '1.6': { distanceKm: 1.6, label: '1.6 KM', excellentSec: 330, goodSec: 345, passSec: 360, hint: 'EXCELLENT ≤ 5:30 • GOOD 5:31–5:45 • PASS 5:46–6:00' },
+  '2.4': { distanceKm: 2.4, label: '2.4 KM', excellentSec: 570, goodSec: 630, passSec: 690, hint: 'EXCELLENT ≤ 9:30 • GOOD 9:31–10:30 • PASS 10:31–11:30' },
+  '5': { distanceKm: 5, label: '5 KM', excellentSec: 1320, goodSec: 1440, passSec: 1560, hint: 'EXCELLENT ≤ 22:00 • GOOD 22:01–24:00 • PASS 24:01–26:00' },
+  '0.1': { distanceKm: 0.1, label: '100m Sprint', excellentSec: 14, goodSec: 15, passSec: 16, hint: 'EXCELLENT ≤ 0:14 • GOOD 0:15 • PASS 0:16' },
+};
+
+export const ARMY_PPT_STANDARDS = {
+  pullups: { label: 'Pull-Ups / Chin-Ups (Beam)', target: 10, minPass: 6 },
+  pushups: { label: 'Push-Ups', target: 40, minPass: 20 },
+  situps: { label: 'Sit-Ups (Bent Knee)', target: 40, minPass: 20 },
+  squats: { label: 'Squats / Lunges', target: 50, minPass: null },
+};
+
+// Distance aur finish time ke hisaab se official Indian Army BPET/PPT Grade calculate karta hai
+export function computeArmyRunGrade(distanceKm, durationMs) {
+  const dist = Number(distanceKm) || 1.6;
+  const sec = Math.max(0, Math.floor((Number(durationMs) || 0) / 1000));
+
+  let std = null;
+  if (Math.abs(dist - 1.6) <= 0.06) std = ARMY_RUN_STANDARDS['1.6'];
+  else if (Math.abs(dist - 2.4) <= 0.06) std = ARMY_RUN_STANDARDS['2.4'];
+  else if (Math.abs(dist - 5) <= 0.12) std = ARMY_RUN_STANDARDS['5'];
+  else if (dist <= 0.15) std = ARMY_RUN_STANDARDS['0.1'];
+
+  if (std) {
+    if (sec <= std.excellentSec) return { grade: 'EXCELLENT', code: 'excellent', hint: std.hint };
+    if (sec <= std.goodSec) return { grade: 'GOOD', code: 'good', hint: std.hint };
+    if (sec <= std.passSec) return { grade: 'PASS', code: 'pass', hint: std.hint };
+    return { grade: 'NEEDS PRACTICE', code: 'practice', hint: std.hint };
+  }
+
+  const paceSecPerKm = sec / Math.max(0.1, dist);
+  const customHint = 'Pace Benchmarks: ≤ 3:45/km EXCELLENT • ≤ 4:15/km GOOD • ≤ 4:45/km PASS';
+  if (paceSecPerKm <= 225) return { grade: 'EXCELLENT', code: 'excellent', hint: customHint };
+  if (paceSecPerKm <= 255) return { grade: 'GOOD', code: 'good', hint: customHint };
+  if (paceSecPerKm <= 285) return { grade: 'PASS', code: 'pass', hint: customHint };
+  return { grade: 'NEEDS PRACTICE', code: 'practice', hint: customHint };
+}
+
+export function getPptBenchmarkStatus(type, value) {
+  const std = ARMY_PPT_STANDARDS[type];
+  const count = Math.max(0, Math.round(Number(value) || 0));
+  if (!std) return { grade: 'LOGGED', code: 'good' };
+  if (count >= std.target) {
+    return {
+      grade: std.minPass != null ? 'EXCELLENT' : 'TARGET HIT',
+      code: 'excellent',
+    };
+  }
+  if (std.minPass != null && count >= std.minPass) {
+    return { grade: 'PASS', code: 'pass' };
+  }
+  if (count === 0) {
+    return { grade: 'NOT STARTED', code: 'muted' };
+  }
+  return { grade: 'NEEDS PRACTICE', code: 'practice' };
+}
+
+function formatClockHMSCompact(ms) {
+  const totalSec = Math.max(0, Math.floor((Number(ms) || 0) / 1000));
+  const hrs = Math.floor(totalSec / 3600);
+  const mins = Math.floor((totalSec % 3600) / 60);
+  const secs = totalSec % 60;
+  return `${String(hrs).padStart(2, '0')}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+}
+
+function formatHumanDuration(ms) {
+  const totalMin = Math.max(0, Math.round((Number(ms) || 0) / 60_000));
+  const hrs = Math.floor(totalMin / 60);
+  const mins = totalMin % 60;
+  if (hrs === 0) return `${mins}m`;
+  if (mins === 0) return `${hrs}h`;
+  return `${hrs}h ${mins}m`;
+}
+
+// Kisi bhi date ke liye Study, Coding, Army PT aur Daily Target % ka Aaj Ki Summary text compile karta hai
+export function compileDaySummaryData(state, dateKey, activeElapsedByDate = {}) {
+  const dk = isValidDateKey(dateKey) ? dateKey : getLocalDateKey();
+  let cdsMs = 0;
+  let bcaMs = 0;
+  let physMs = 0;
+  const breakdownMap = new Map();
+
+  for (const s of state.sessions || []) {
+    if (s.date !== dk) continue;
+    if (s.category === 'cds') cdsMs += s.durationMs;
+    else if (s.category === 'bca') bcaMs += s.durationMs;
+    else if (s.category === 'physical') physMs += s.durationMs;
+
+    const label = s.tag ? `${s.subCategory} (${s.tag})` : s.subCategory;
+    breakdownMap.set(label, (breakdownMap.get(label) || 0) + s.durationMs);
+  }
+
+  const liveExtraMs = Number(activeElapsedByDate?.[dk]) || 0;
+  const studyCodingMs = cdsMs + bcaMs;
+  const totalDayMs = cdsMs + bcaMs + physMs + liveExtraMs;
+  const dailyTargetMs =
+    ((state.settings?.cdsTargetMin || 0) +
+      (state.settings?.bcaTargetMin || 0) +
+      (state.settings?.physicalTargetMin || 0)) *
+    60_000;
+  const targetPct = dailyTargetMs > 0 ? Math.round((totalDayMs / dailyTargetMs) * 100) : 0;
+
+  const subjectParts = [...breakdownMap.entries()].map(
+    ([label, ms]) => `${label}: ${formatHumanDuration(ms)}`
+  );
+
+  const dayRuns = (state.runs || []).filter((r) => r.date === dk);
+  const runsSummaryParts = dayRuns.map((r) => {
+    const g = r.grade || computeArmyRunGrade(r.distanceKm, r.durationMs).grade;
+    return `${r.distanceKm} KM in ${formatClockHMSCompact(r.durationMs)} [${g}]`;
+  });
+
+  const reps = state.repsByDate?.[dk] || { pushups: 0, pullups: 0, situps: 0, squats: 0 };
+  const repsTotal = (reps.pushups || 0) + (reps.pullups || 0) + (reps.situps || 0) + (reps.squats || 0);
+  const repsText = `Pull-ups: ${reps.pullups || 0}, Push-ups: ${reps.pushups || 0}, Sit-ups: ${reps.situps || 0}, Squats: ${reps.squats || 0}`;
+
+  const gto = state.gtoByDate?.[dk] || { ditchJump: false, ropeClimb: false, cooldown: false };
+  const gtoCompleted = [
+    gto.ditchJump ? '9ft Ditch Jump' : null,
+    gto.ropeClimb ? '5m Rope Climb' : null,
+    gto.cooldown ? 'Stretching/Cool-down' : null,
+  ].filter(Boolean);
+
+  const studyLine = `Study & Coding: ${formatHumanDuration(studyCodingMs)}${
+    subjectParts.length > 0 ? ` (${subjectParts.join(', ')})` : ' (No timed sessions yet)'
+  }`;
+  const ptParts = [
+    runsSummaryParts.length > 0 ? `Runs: ${runsSummaryParts.join('; ')}` : 'Runs: None',
+    `Reps (${repsTotal}): ${repsText}`,
+    gtoCompleted.length > 0 ? `GTO Readiness: ${gtoCompleted.join(', ')}` : 'GTO Readiness: Pending',
+  ];
+  const ptLine = `Army PT: ${ptParts.join(' | ')}`;
+  const targetLine = `Daily Target Achieved: ${targetPct}% (${formatHumanDuration(totalDayMs)} / ${formatHumanDuration(dailyTargetMs)})`;
+
+  return {
+    dateKey: dk,
+    studyCodingMs,
+    cdsMs,
+    bcaMs,
+    physMs,
+    totalDayMs,
+    targetPct,
+    subjectParts,
+    runsSummaryParts,
+    reps,
+    gtoCompleted,
+    studyLine,
+    ptLine,
+    targetLine,
+    summaryText: [studyLine, ptLine, targetLine].join('\n'),
+  };
+}
+
 export const DEFAULT_STATE = {
   version: 1,
   authProfile: null,
@@ -26,15 +183,17 @@ export const DEFAULT_STATE = {
     physicalTargetMin: 90,  // 1.5 hrs default
     streakRule: 'any_session', // 'any_session' ya 'min_minutes'
     streakMinMinutes: 30,
-    pushupTarget: 50,
-    pullupTarget: 15,
-    situpTarget: 50,
+    pushupTarget: 40,
+    pullupTarget: 10,
+    situpTarget: 40,
+    squatTarget: 50,
     scriptUrl: DEFAULT_SCRIPT_URL,
   },
   bcaSubjects: [...DEFAULT_BCA_SUBJECTS],
   sessions: [],
   runs: [],
   repsByDate: {},
+  gtoByDate: {},
   ssbNotes: [],
   journalByDate: {},
 };
@@ -328,6 +487,7 @@ export function normalizeState(raw) {
     base.settings.pushupTarget = clampInt(raw.settings.pushupTarget, 1, 1000, base.settings.pushupTarget);
     base.settings.pullupTarget = clampInt(raw.settings.pullupTarget, 1, 500, base.settings.pullupTarget);
     base.settings.situpTarget = clampInt(raw.settings.situpTarget, 1, 1000, base.settings.situpTarget);
+    base.settings.squatTarget = clampInt(raw.settings.squatTarget, 1, 2000, base.settings.squatTarget);
     const rawUrl = typeof raw.settings.scriptUrl === 'string' ? raw.settings.scriptUrl.trim().slice(0, 500) : '';
     base.settings.scriptUrl = rawUrl || DEFAULT_SCRIPT_URL;
   }
@@ -358,22 +518,30 @@ export function normalizeState(raw) {
   if (Array.isArray(raw.runs)) {
     base.runs = raw.runs
       .filter((item) => item && typeof item === 'object' && isValidDateKey(item.date))
-      .map((item) => ({
-        id: typeof item.id === 'string' ? item.id : createId('run'),
-        date: item.date,
-        distanceKm: Math.max(0.1, Math.min(200, Number(item.distanceKm) || 1.6)),
-        durationMs: Math.max(1000, Math.round(Number(item.durationMs) || 0)),
-        laps: Array.isArray(item.laps)
-          ? item.laps
-              .filter((lap) => lap && typeof lap === 'object')
-              .map((lap, idx) => ({
-                lapNumber: clampInt(lap.lapNumber, 1, 999, idx + 1),
-                splitMs: Math.max(0, Math.round(Number(lap.splitMs) || 0)),
-                totalMs: Math.max(0, Math.round(Number(lap.totalMs) || 0)),
-              }))
-          : [],
-        createdAt: Number.isFinite(Number(item.createdAt)) ? Number(item.createdAt) : Date.now(),
-      }));
+      .map((item) => {
+        const distanceKm = Math.max(0.1, Math.min(200, Number(item.distanceKm) || 1.6));
+        const durationMs = Math.max(1000, Math.round(Number(item.durationMs) || 0));
+        const computedGrade = computeArmyRunGrade(distanceKm, durationMs).grade;
+        return {
+          id: typeof item.id === 'string' ? item.id : createId('run'),
+          date: item.date,
+          distanceKm,
+          durationMs,
+          grade: typeof item.grade === 'string' && item.grade.trim()
+            ? item.grade.trim().slice(0, 30)
+            : computedGrade,
+          laps: Array.isArray(item.laps)
+            ? item.laps
+                .filter((lap) => lap && typeof lap === 'object')
+                .map((lap, idx) => ({
+                  lapNumber: clampInt(lap.lapNumber, 1, 999, idx + 1),
+                  splitMs: Math.max(0, Math.round(Number(lap.splitMs) || 0)),
+                  totalMs: Math.max(0, Math.round(Number(lap.totalMs) || 0)),
+                }))
+            : [],
+          createdAt: Number.isFinite(Number(item.createdAt)) ? Number(item.createdAt) : Date.now(),
+        };
+      });
   }
 
   if (raw.repsByDate && typeof raw.repsByDate === 'object') {
@@ -383,6 +551,18 @@ export function normalizeState(raw) {
         pushups: clampInt(reps.pushups, 0, 5000, 0),
         pullups: clampInt(reps.pullups, 0, 2000, 0),
         situps: clampInt(reps.situps, 0, 5000, 0),
+        squats: clampInt(reps.squats, 0, 5000, 0),
+      };
+    }
+  }
+
+  if (raw.gtoByDate && typeof raw.gtoByDate === 'object') {
+    for (const [dateKey, gto] of Object.entries(raw.gtoByDate)) {
+      if (!isValidDateKey(dateKey) || !gto || typeof gto !== 'object') continue;
+      base.gtoByDate[dateKey] = {
+        ditchJump: Boolean(gto.ditchJump),
+        ropeClimb: Boolean(gto.ropeClimb),
+        cooldown: Boolean(gto.cooldown),
       };
     }
   }
@@ -403,7 +583,9 @@ export function normalizeState(raw) {
     for (const [dateKey, entry] of Object.entries(raw.journalByDate)) {
       if (!isValidDateKey(dateKey) || !entry || typeof entry !== 'object') continue;
       base.journalByDate[dateKey] = {
-        summary: typeof entry.summary === 'string' ? entry.summary.slice(0, 5000) : '',
+        josh: typeof entry.josh === 'string' && entry.josh.trim() ? entry.josh.trim().slice(0, 60) : DEFAULT_JOSH_LEVEL,
+        summary: typeof entry.summary === 'string' ? entry.summary.slice(0, 6000) : '',
+        personalDiary: typeof entry.personalDiary === 'string' ? entry.personalDiary.slice(0, 6000) : '',
         topics: typeof entry.topics === 'string' ? entry.topics.slice(0, 1500) : '',
         codingProgress: typeof entry.codingProgress === 'string' ? entry.codingProgress.slice(0, 1500) : '',
         tomorrowGoal: typeof entry.tomorrowGoal === 'string' ? entry.tomorrowGoal.slice(0, 1500) : '',
@@ -625,7 +807,7 @@ export function parseBackupJson(jsonText) {
       return { ok: false, error: 'Invalid JSON structure.' };
     }
     const candidate = parsed.data && typeof parsed.data === 'object' ? parsed.data : parsed;
-    if (!candidate.settings && !Array.isArray(candidate.sessions) && !candidate.journalByDate && !candidate.authProfile && !Array.isArray(candidate.usersList)) {
+    if (!candidate.settings && !Array.isArray(candidate.sessions) && !candidate.journalByDate && !candidate.authProfile && !Array.isArray(candidate.usersList) && !candidate.gtoByDate) {
       return { ok: false, error: 'Backup format recognized nahi hua.' };
     }
     const cleanState = normalizeState(candidate);

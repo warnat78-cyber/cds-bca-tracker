@@ -1,6 +1,7 @@
 // Timer engine: Timestamp-based crash-proof timer jo page refresh ya phone lock hone par bhi accurate rehta hai
 
 import {
+  computeArmyRunGrade,
   createId,
   getLocalDateKey,
   loadActiveTimerRaw,
@@ -288,11 +289,14 @@ export class TimerEngine {
 
     let runRecord = null;
     if (snapshot.category === 'physical' && snapshot.subCategory === 'Running' && totalMs >= 1000) {
+      const distKm = Math.max(0.1, Number(finalDistance) || 1.6);
+      const durMs = Math.round(totalMs);
       runRecord = {
         id: createId('run'),
         date: getLocalDateKey(now),
-        distanceKm: Math.max(0.1, Number(finalDistance) || 1.6),
-        durationMs: Math.round(totalMs),
+        distanceKm: distKm,
+        durationMs: durMs,
+        grade: computeArmyRunGrade(distKm, durMs).grade,
         laps: snapshot.laps || [],
         createdAt: now,
       };

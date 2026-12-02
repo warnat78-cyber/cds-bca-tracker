@@ -1,6 +1,6 @@
 // Report module: Detailed multi-section A4 Performance Dossier banata hai aur 100% offline window.print() se PDF export karta hai
 
-import { calculateStreaks, getLocalDateKey, shiftLocalDateKey } from './storage.js';
+import { calculateStreaks, computeArmyRunGrade, getLocalDateKey, shiftLocalDateKey } from './storage.js';
 import { formatDurationHMS, formatHoursMinutes } from './timer.js';
 
 // Safe DOM builder (innerHTML ke bina clean nodes create karta hai)
@@ -55,6 +55,7 @@ export function resolveReportRange(rangeType, state, customStart = '', customEnd
       ...state.sessions.map((s) => s.date),
       ...state.runs.map((r) => r.date),
       ...Object.keys(state.repsByDate),
+      ...Object.keys(state.gtoByDate || {}),
       ...state.ssbNotes.map((n) => n.date),
       ...Object.keys(state.journalByDate),
     ].sort();
@@ -169,7 +170,11 @@ export function generateDetailedPdfReport({ state, activeElapsedByDate = {}, ran
     .toSorted(([a], [b]) => a.localeCompare(b));
 
   const repsDates = Object.entries(state.repsByDate)
-    .filter(([d, r]) => inRange(d) && (r.pushups > 0 || r.pullups > 0 || r.situps > 0))
+    .filter(([d, r]) => inRange(d) && (r.pushups > 0 || r.pullups > 0 || r.situps > 0 || r.squats > 0))
+    .toSorted(([a], [b]) => a.localeCompare(b));
+
+  const gtoDates = Object.entries(state.gtoByDate || {})
+    .filter(([d, g]) => inRange(d) && (g.ditchJump || g.ropeClimb || g.cooldown))
     .toSorted(([a], [b]) => a.localeCompare(b));
 
   let totalMs = 0;
@@ -180,6 +185,7 @@ export function generateDetailedPdfReport({ state, activeElapsedByDate = {}, ran
   }
   for (const r of runs) activeDatesSet.add(r.date);
   for (const [d] of repsDates) activeDatesSet.add(d);
+  for (const [d] of gtoDates) activeDatesSet.add(d);
 
   const dailyTargetMs =
     (state.settings.cdsTargetMin + state.settings.bcaTargetMin + state.settings.physicalTargetMin) * 60_000;
@@ -190,12 +196,14 @@ export function generateDetailedPdfReport({ state, activeElapsedByDate = {}, ran
   let totalPushups = 0;
   let totalPullups = 0;
   let totalSitups = 0;
+  let totalSquats = 0;
   for (const [, reps] of repsDates) {
     totalPushups += reps.pushups || 0;
     totalPullups += reps.pullups || 0;
     totalSitups += reps.situps || 0;
+    totalSquats += reps.squats || 0;
   }
-  const totalRepsAll = totalPushups + totalPullups + totalSitups;
+  const totalRepsAll = totalPushups + totalPullups + totalSitups + totalSquats;
 
   const streaks = calculateStreaks(state, activeElapsedByDate);
   const userDisplay = state.authProfile?.displayName || 'Officer Cadet';
@@ -236,7 +244,7 @@ export function generateDetailedPdfReport({ state, activeElapsedByDate = {}, ran
       ),
       el('div', { className: 'print-kpi-box' },
         el('strong', { textContent: `${totalRepsAll} reps` }),
-        el('span', { textContent: `P: ${totalPushups} • PU: ${totalPullups} • S: ${totalSitups}` })
+        el('span', { textContent: `PU: ${totalPullups} • P: ${totalPushups} • S: ${totalSitups} • SQ: ${totalSquats}` })
       ),
       el('div', { className: 'print-kpi-box' },
         el('strong', { textContent: `${activeDatesSet.size} days` }),
@@ -292,70 +300,86 @@ export function generateDetailedPdfReport({ state, activeElapsedByDate = {}, ran
     )
   );
 
-  // Section 5: Army Physical & Running Performance Table
+  // Section 5: Army Physical & Running Performance Table (BPET Grades, Reps & GTO Checklist)
   const runRows = runs.length > 0
     ? runs.map((r) => {
         const lapSummary = r.laps && r.laps.length > 0
           ? r.laps.map((l) => `L${l.lapNumber}: ${formatDurationHMS(l.splitMs)}`).join(', ')
           : 'No laps recorded';
+        const grade = r.grade || computeArmyRunGrade(r.distanceKm, r.durationMs).grade;
         return el('tr', {},
           el('td', { textContent: formatReportDate(r.date) }),
           el('td', { textContent: `${r.distanceKm} km` }),
           el('td', { textContent: `${formatDurationHMS(r.durationMs)} (${formatPace(r.durationMs, r.distanceKm)})` }),
+          el('td', {}, el('strong', { textContent: grade })),
           el('td', { textContent: lapSummary })
         );
       })
-    : [el('tr', {}, el('td', { colspan: '4', textContent: 'No running sessions recorded in this period.' }))];
+    : [el('tr', {}, el('td', { colspan: '5', textContent: 'No running sessions recorded in this period.' }))];
 
-  const repRows = repsDates.length > 0
-    ? repsDates.map(([dk, r]) =>
-        el('tr', {},
+  const ptAllDates = [...new Set([...repsDates.map(([d]) => d), ...gtoDates.map(([d]) => d)])].toSorted();
+  const repRows = ptAllDates.length > 0
+    ? ptAllDates.map((dk) => {
+        const r = state.repsByDate[dk] || { pushups: 0, pullups: 0, situps: 0, squats: 0 };
+        const gto = state.gtoByDate?.[dk] || {};
+        const gtoDone = [
+          gto.ditchJump ? '9ft Ditch' : null,
+          gto.ropeClimb ? '5m Rope' : null,
+          gto.cooldown ? 'Cool-down' : null,
+        ].filter(Boolean);
+        return el('tr', {},
           el('td', { textContent: formatReportDate(dk) }),
-          el('td', { textContent: String(r.pushups || 0) }),
           el('td', { textContent: String(r.pullups || 0) }),
+          el('td', { textContent: String(r.pushups || 0) }),
           el('td', { textContent: String(r.situps || 0) }),
-          el('td', { textContent: String((r.pushups || 0) + (r.pullups || 0) + (r.situps || 0)) })
-        )
-      )
-    : [el('tr', {}, el('td', { colspan: '5', textContent: 'No physical reps logged in this period.' }))];
+          el('td', { textContent: String(r.squats || 0) }),
+          el('td', { textContent: String((r.pushups || 0) + (r.pullups || 0) + (r.situps || 0) + (r.squats || 0)) }),
+          el('td', { textContent: gtoDone.length > 0 ? gtoDone.join(', ') : '—' })
+        );
+      })
+    : [el('tr', {}, el('td', { colspan: '7', textContent: 'No physical reps or GTO drills logged in this period.' }))];
 
   const physSection = el('section', { className: 'print-section' },
-    el('h2', { textContent: '4. Army Physical & Running Performance' }),
-    el('h3', { className: 'print-subhead', textContent: 'Running Logs & Lap Splits' }),
+    el('h2', { textContent: '4. Army Physical & Running Performance (BPET & PPT)' }),
+    el('h3', { className: 'print-subhead', textContent: 'Running Logs, Army Grades & Lap Splits' }),
     el('table', { className: 'print-table' },
       el('thead', {}, el('tr', {},
         el('th', { textContent: 'Date' }),
         el('th', { textContent: 'Distance' }),
         el('th', { textContent: 'Run Time & Pace' }),
+        el('th', { textContent: 'Army Grade' }),
         el('th', { textContent: 'Lap Splits' })
       )),
       el('tbody', {}, ...runRows)
     ),
-    el('h3', { className: 'print-subhead', textContent: 'Daily Physical Reps Breakdown' }),
+    el('h3', { className: 'print-subhead', textContent: 'Daily PPT Strength Reps & SSB GTO Readiness' }),
     el('table', { className: 'print-table' },
       el('thead', {}, el('tr', {},
         el('th', { textContent: 'Date' }),
-        el('th', { textContent: 'Pushups' }),
-        el('th', { textContent: 'Pull-ups / Chin-ups' }),
-        el('th', { textContent: 'Situps' }),
-        el('th', { textContent: 'Daily Total' })
+        el('th', { textContent: 'Pull-ups (10+)' }),
+        el('th', { textContent: 'Pushups (40+)' }),
+        el('th', { textContent: 'Situps (40+)' }),
+        el('th', { textContent: 'Squats (50+)' }),
+        el('th', { textContent: 'Total Reps' }),
+        el('th', { textContent: 'SSB GTO Checklist' })
       )),
       el('tbody', {}, ...repRows)
     )
   );
 
-  // Section 6: Daily Journal & SSB Prep Notes (complete, untruncated text)
+  // Section 6: Daily Diary, Aaj Ki Summary & SSB Prep Notes (complete, untruncated text)
   const journalNodes = journals.length > 0
     ? journals.map(([dk, j]) =>
         el('article', { className: 'print-entry' },
-          el('strong', { textContent: formatReportDate(dk) }),
+          el('strong', { textContent: `${formatReportDate(dk)}${j.josh ? ` • ${j.josh}` : ''}` }),
+          j.summary ? el('p', { textContent: `Aaj Ki Summary:\n${j.summary}` }) : null,
+          j.personalDiary ? el('p', { textContent: `Meri Personal Diary:\n${j.personalDiary}` }) : null,
           j.topics ? el('p', { textContent: `Topics Covered: ${j.topics}` }) : null,
           j.codingProgress ? el('p', { textContent: `Coding & Practical: ${j.codingProgress}` }) : null,
-          j.summary ? el('p', { textContent: `Daily Summary: ${j.summary}` }) : null,
           j.tomorrowGoal ? el('p', { textContent: `Next Target: ${j.tomorrowGoal}` }) : null
         )
       )
-    : [el('p', { className: 'print-empty', textContent: 'No daily journal entries recorded in this period.' })];
+    : [el('p', { className: 'print-empty', textContent: 'No personal diary entries recorded in this period.' })];
 
   const ssbNodes = ssbNotes.length > 0
     ? ssbNotes.map((n) =>
@@ -367,8 +391,8 @@ export function generateDetailedPdfReport({ state, activeElapsedByDate = {}, ran
     : [el('p', { className: 'print-empty', textContent: 'No SSB prep notes recorded in this period.' })];
 
   const journalSection = el('section', { className: 'print-section' },
-    el('h2', { textContent: '5. Daily Journal & SSB Prep Notes' }),
-    el('h3', { className: 'print-subhead', textContent: 'Daily Reflection Diary' }),
+    el('h2', { textContent: '5. Aaj Ki Summary, Personal Diary & SSB Prep Notes' }),
+    el('h3', { className: 'print-subhead', textContent: 'Personal Diary & Day Summaries' }),
     ...journalNodes,
     el('h3', { className: 'print-subhead', textContent: 'SSB & Current Affairs Notes' }),
     ...ssbNodes

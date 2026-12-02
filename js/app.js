@@ -1,13 +1,17 @@
 // Main App Controller: UI rendering, event handling, dialogs, PDF print report, aur PWA registration
 
 import {
+  DEFAULT_JOSH_LEVEL,
   DEFAULT_STATE,
   PLACEHOLDER_SCRIPT_URL,
   calculateStreaks,
+  compileDaySummaryData,
+  computeArmyRunGrade,
   createId,
   exportBackupJson,
   flushPendingStateSave,
   getLocalDateKey,
+  getPptBenchmarkStatus,
   loadState,
   mergeUsersLists,
   normalizeState,
@@ -63,9 +67,10 @@ import {
 
 const VIEW_META = {
   dashboard: { title: 'Mission Dashboard', docTitle: 'Dashboard' },
-  cds: { title: 'CDS (Indian Army)', docTitle: 'CDS Army Prep' },
+  cds: { title: 'CDS Written Prep (OTA / IMA)', docTitle: 'CDS Army Prep' },
+  pt: { title: 'Army PT (BPET & PPT)', docTitle: 'Army PT' },
   bca: { title: 'BCA 3rd Sem & Coding', docTitle: 'BCA & Coding' },
-  journal: { title: 'Daily Journal & PDF Report', docTitle: 'Journal & PDF' },
+  journal: { title: 'Personal Diary & Day Summary', docTitle: 'Diary & Summary' },
   settings: { title: 'Settings & Backup', docTitle: 'Settings' },
 };
 
@@ -83,6 +88,9 @@ let lastOnlineSyncAt = 0;
 let lastTickMinuteBucket = -1;
 let cachedClockKey = null;
 let cachedClockEl = null;
+let lastLiveRunGradeText = '';
+let lastLiveRunGradeClass = '';
+let selectedRunDistKm = 1.6;
 
 // Helper: XSS-safe DOM element builder (innerHTML bilkul use nahi karta)
 function el(tag, attrs = {}, ...children) {
@@ -127,6 +135,43 @@ function formatPace(durationMs, distanceKm) {
   const mins = Math.floor(totalSecPerKm / 60);
   const secs = totalSecPerKm % 60;
   return `${mins}:${String(secs).padStart(2, '0')} /km`;
+}
+
+// Helper: Grade pill badge ka text aur color class update karta hai (redundant DOM writes rokta hai)
+function applyGradePill(elm, statusObj, textOverride = null) {
+  if (!elm || !statusObj) return;
+  const nextText = textOverride ?? statusObj.grade;
+  const nextClass = `grade-pill grade-${statusObj.code || 'muted'}`;
+  if (elm.textContent !== nextText) elm.textContent = nextText;
+  if (elm.className !== nextClass) elm.className = nextClass;
+}
+
+// Helper: MM:SS ya HH:MM:SS time string ko milliseconds me convert karta hai
+function parseRunDurationInput(rawStr) {
+  const cleaned = String(rawStr || '').trim();
+  const parts = cleaned.split(':').map((p) => Number(p.trim()));
+  if (parts.length < 2 || parts.length > 3 || parts.some((n) => !Number.isInteger(n) || n < 0)) {
+    return null;
+  }
+  if (parts.some((n, idx) => idx > 0 && n >= 60)) return null;
+  const totalSec =
+    parts.length === 2 ? parts[0] * 60 + parts[1] : parts[0] * 3600 + parts[1] * 60 + parts[2];
+  return totalSec > 0 ? totalSec * 1000 : null;
+}
+
+// Helper: Running stopwatch live grade ya benchmark hint bina lag ke update karta hai
+function updateLiveRunGradeUI(isRunActive, elapsedMs, distKm = selectedRunDistKm) {
+  const gradeEl = document.getElementById('run-live-grade');
+  if (!gradeEl) return;
+  const info = computeArmyRunGrade(distKm, isRunActive ? elapsedMs : 0);
+  const nextText = isRunActive ? `Live Pace Grade: ${info.grade}` : info.hint;
+  const nextClass = isRunActive ? `grade-pill grade-${info.code}` : 'grade-pill grade-muted';
+  if (nextText !== lastLiveRunGradeText || nextClass !== lastLiveRunGradeClass) {
+    lastLiveRunGradeText = nextText;
+    lastLiveRunGradeClass = nextClass;
+    gradeEl.textContent = nextText;
+    gradeEl.className = nextClass;
+  }
 }
 
 // Accessible Toast Notifications (popover="manual" + screen-reader live region)
@@ -307,12 +352,16 @@ function commitCurrentTimer(overrideNote = '', overrideDistanceKm = null) {
     state = res.state;
     // Offline sync queue me exact payload push karein aur online hone par auto-sync trigger karein
     if (extracted.runRecord) {
+      const runGrade =
+        extracted.runRecord.grade ||
+        computeArmyRunGrade(extracted.runRecord.distanceKm, extracted.runRecord.durationMs).grade;
       enqueueSyncItem(
         buildFitnessLogPayload(
           {
             date: extracted.runRecord.date,
             activity: 'Running',
             value: `${extracted.runRecord.distanceKm} km`,
+            grade: runGrade,
             runTime: formatDurationHMS(extracted.runRecord.durationMs),
             laps: extracted.runRecord.laps.map((l) => `#${l.lapNumber} ${formatDurationHMS(l.splitMs)}`),
           },
@@ -326,8 +375,11 @@ function commitCurrentTimer(overrideNote = '', overrideDistanceKm = null) {
     }
     triggerAutoSync();
 
+    const runGradeText = extracted.runRecord
+      ? ` (${extracted.runRecord.grade || computeArmyRunGrade(extracted.runRecord.distanceKm, extracted.runRecord.durationMs).grade})`
+      : '';
     const msg = extracted.runRecord
-      ? `Run saved: ${extracted.runRecord.distanceKm} km in ${formatDurationHMS(extracted.runRecord.durationMs)}`
+      ? `Run saved: ${extracted.runRecord.distanceKm} km in ${formatDurationHMS(extracted.runRecord.durationMs)}${runGradeText}`
       : `${extracted.snapshot.subCategory} saved (${formatHoursMinutes(extracted.totalMs)})`;
     showToast(msg);
   } else {
@@ -431,11 +483,18 @@ function onTimerTick(tickInfo) {
     }
   }
 
+  if (activeView === 'pt' && tickInfo.category === 'physical' && tickInfo.subCategory === 'Running') {
+    updateLiveRunGradeUI(true, tickInfo.elapsedMs, selectedRunDistKm);
+  }
+
   // Dashboard rings aur "today" minute badges sirf minute change hone par update karein
   const minuteBucket = Math.floor(tickInfo.elapsedMs / 60_000);
   if (minuteBucket !== lastTickMinuteBucket) {
     lastTickMinuteBucket = minuteBucket;
     updateTelemetryNumbersOnly(false);
+    if (activeView === 'journal') {
+      renderDaySummaryCard();
+    }
   }
 }
 
@@ -521,6 +580,7 @@ function updateLiveTimersAndStats(forceCharts = false) {
     runSaveBtn.hidden = false;
     renderLapsTable(snap.active.laps || []);
     lapsWrap.hidden = (snap.active.laps || []).length === 0;
+    updateLiveRunGradeUI(true, snap.elapsedMs, Number(snap.active.distanceKm) || selectedRunDistKm);
   } else {
     runStartBtn.hidden = false;
     runStartBtn.textContent = 'Start Run';
@@ -528,6 +588,7 @@ function updateLiveTimersAndStats(forceCharts = false) {
     runLapBtn.hidden = true;
     runSaveBtn.hidden = true;
     lapsWrap.hidden = true;
+    updateLiveRunGradeUI(false, 0, selectedRunDistKm);
   }
 
   updateTelemetryNumbersOnly(forceCharts, snap);
@@ -730,11 +791,15 @@ function renderRunsList() {
       textContent: 'Delete',
     });
 
+    const gradeInfo = computeArmyRunGrade(run.distanceKm, run.durationMs);
+    const gradeLabel = run.grade || gradeInfo.grade;
+
     return el('li', { className: 'log-item' },
       el('div', { className: 'log-main' },
         el('div', { className: 'log-title-line' },
           el('span', { className: 'badge-phys', textContent: `${run.distanceKm} KM` }),
           el('strong', { textContent: formatDurationHMS(run.durationMs) }),
+          el('span', { className: `grade-pill grade-${gradeInfo.code}`, textContent: gradeLabel }),
           el('span', { className: 'badge-muted', textContent: formatPace(run.durationMs, run.distanceKm) })
         ),
         el('span', {
@@ -749,19 +814,47 @@ function renderRunsList() {
   listEl.replaceChildren(...nodes);
 }
 
+// Aaj ke Army PPT reps (Pull-ups, Push-ups, Sit-ups, Squats) aur benchmark badges render karta hai
 function renderReps() {
   const todayKey = getLocalDateKey();
-  const reps = state.repsByDate[todayKey] || { pushups: 0, pullups: 0, situps: 0 };
+  const reps = state.repsByDate[todayKey] || { pushups: 0, pullups: 0, situps: 0, squats: 0 };
 
   const updateRepRow = (type, value, target) => {
-    document.getElementById(`rep-${type}-val`).textContent = `${value} / ${target}`;
+    const valEl = document.getElementById(`rep-${type}-val`);
+    const barEl = document.getElementById(`rep-${type}-bar`);
+    const gradeEl = document.getElementById(`rep-${type}-grade`);
+    if (valEl) valEl.textContent = `${value} / ${target}`;
     const pct = target > 0 ? Math.min(100, Math.round((value / target) * 100)) : 0;
-    document.getElementById(`rep-${type}-bar`).style.width = `${pct}%`;
+    if (barEl) barEl.style.width = `${pct}%`;
+    applyGradePill(gradeEl, getPptBenchmarkStatus(type, value));
   };
 
-  updateRepRow('pushups', reps.pushups, state.settings.pushupTarget);
-  updateRepRow('pullups', reps.pullups, state.settings.pullupTarget);
-  updateRepRow('situps', reps.situps, state.settings.situpTarget);
+  updateRepRow('pullups', reps.pullups || 0, state.settings.pullupTarget);
+  updateRepRow('pushups', reps.pushups || 0, state.settings.pushupTarget);
+  updateRepRow('situps', reps.situps || 0, state.settings.situpTarget);
+  updateRepRow('squats', reps.squats || 0, state.settings.squatTarget);
+}
+
+// SSB GTO Obstacle Readiness checkboxes (9ft Ditch, 5m Rope, Cool-down) update karta hai
+function renderGtoChecklist() {
+  const todayKey = getLocalDateKey();
+  const gto = state.gtoByDate?.[todayKey] || { ditchJump: false, ropeClimb: false, cooldown: false };
+  const pairs = [
+    ['gto-ditch-jump', Boolean(gto.ditchJump)],
+    ['gto-rope-climb', Boolean(gto.ropeClimb)],
+    ['gto-cooldown', Boolean(gto.cooldown)],
+  ];
+  let doneCount = 0;
+  for (const [id, checked] of pairs) {
+    const input = document.getElementById(id);
+    if (input) input.checked = checked;
+    if (checked) doneCount += 1;
+  }
+  const badge = document.getElementById('gto-progress-badge');
+  if (badge) {
+    badge.textContent = `${doneCount} / 3 Done`;
+    badge.className = doneCount === 3 ? 'grade-pill grade-excellent' : 'badge-cds';
+  }
 }
 
 function renderSsbNotes() {
@@ -825,39 +918,68 @@ function renderBcaSubjects() {
   listEl.replaceChildren(...items);
 }
 
-function loadJournalFormForDate(dateKey) {
-  const entry = state.journalByDate[dateKey] || {
-    topics: '',
-    codingProgress: '',
-    summary: '',
-    tomorrowGoal: '',
-  };
-  document.getElementById('journal-topics').value = entry.topics || '';
-  document.getElementById('journal-coding').value = entry.codingProgress || '';
-  document.getElementById('journal-summary').value = entry.summary || '';
-  document.getElementById('journal-tomorrow').value = entry.tomorrowGoal || '';
-  document.getElementById('journal-save-status').textContent =
-    state.journalByDate[dateKey] ? 'Saved ✓' : 'New Entry';
+// Selected date ke liye Study, Coding aur Army PT ka auto-compiled Aaj Ki Summary card update karta hai
+function renderDaySummaryCard(dateKeyOverride = null) {
+  const dateEl = document.getElementById('journal-date-input');
+  const dateKey = dateKeyOverride || dateEl?.value || getLocalDateKey();
+  const compiled = compileDaySummaryData(state, dateKey, timer.getSnapshot().elapsedByDate);
+
+  const labelEl = document.getElementById('summary-date-label');
+  const badgeEl = document.getElementById('summary-target-badge');
+  const studyEl = document.getElementById('summary-study-text');
+  const ptEl = document.getElementById('summary-pt-text');
+  const targetEl = document.getElementById('summary-target-text');
+
+  if (labelEl) labelEl.textContent = `${formatDateNice(dateKey, true)} — Auto-Compiled Telemetry`;
+  if (badgeEl) {
+    badgeEl.textContent = `${compiled.targetPct}% Goal`;
+    badgeEl.className = compiled.targetPct >= 100 ? 'grade-pill grade-excellent' : 'badge-cds';
+  }
+  if (studyEl) studyEl.textContent = compiled.studyLine;
+  if (ptEl) ptEl.textContent = compiled.ptLine;
+  if (targetEl) targetEl.textContent = compiled.targetLine;
 }
 
+function loadJournalFormForDate(dateKey) {
+  const entry = state.journalByDate[dateKey] || {
+    josh: DEFAULT_JOSH_LEVEL,
+    summary: '',
+    personalDiary: '',
+  };
+  const joshSelect = document.getElementById('journal-josh-select');
+  const wantedJosh = entry.josh || DEFAULT_JOSH_LEVEL;
+  if (joshSelect) {
+    const hasOpt = [...joshSelect.options].some((opt) => opt.value === wantedJosh);
+    joshSelect.value = hasOpt ? wantedJosh : DEFAULT_JOSH_LEVEL;
+  }
+  document.getElementById('journal-summary').value = entry.summary || '';
+  document.getElementById('journal-diary').value = entry.personalDiary || '';
+  document.getElementById('journal-save-status').textContent =
+    state.journalByDate[dateKey] ? 'Saved ✓' : 'New Entry';
+  renderDaySummaryCard(dateKey);
+}
+
+// Chronological Personal Diary feed ko expandable <details> accordion cards me render karta hai
 function renderJournalHistory() {
   const listEl = document.getElementById('journal-history-list');
   const entries = Object.entries(state.journalByDate)
     .sort(([a], [b]) => b.localeCompare(a))
-    .slice(0, 12);
+    .slice(0, 15);
 
   if (entries.length === 0) {
-    listEl.replaceChildren(el('li', { className: 'empty-state', textContent: 'Abhi koi daily journal save nahi hua hai.' }));
+    listEl.replaceChildren(
+      el('p', { className: 'empty-state', textContent: 'Abhi koi personal diary entry save nahi hui hai.' })
+    );
     return;
   }
 
-  const nodes = entries.map(([dateKey, entry]) => {
+  const nodes = entries.map(([dateKey, entry], idx) => {
     const openBtn = el('button', {
       type: 'button',
       className: 'btn btn-sm btn-secondary',
       'data-action': 'edit-journal',
       'data-date': dateKey,
-      textContent: 'Edit',
+      textContent: 'Load & Edit',
     });
 
     const delBtn = el('button', {
@@ -869,14 +991,35 @@ function renderJournalHistory() {
       textContent: 'Delete',
     });
 
-    const previewText = entry.summary || entry.topics || entry.codingProgress || 'Saved entry';
-    return el('li', { className: 'log-item' },
-      el('div', { className: 'log-main' },
+    const joshText = entry.josh || DEFAULT_JOSH_LEVEL;
+    const previewRaw = (entry.personalDiary || entry.summary || 'Saved diary entry').replace(/\s+/g, ' ').trim();
+    const previewText = previewRaw.length > 72 ? `${previewRaw.slice(0, 72)}...` : previewRaw;
+
+    const summaryEl = el('summary', { className: 'diary-summary' },
+      el('span', { className: 'diary-summary-label' },
         el('strong', { textContent: formatDateNice(dateKey, true) }),
-        el('p', { className: 'log-note', textContent: previewText.slice(0, 120) })
+        el('span', { className: 'badge-cds', textContent: joshText })
       ),
-      el('div', { className: 'log-actions' }, openBtn, delBtn)
+      el('span', { className: 'muted-copy', textContent: previewText })
     );
+
+    const bodyEl = el('div', { className: 'diary-body' },
+      entry.summary
+        ? el('div', {},
+            el('strong', { textContent: 'Aaj Ki Din Ki Summary' }),
+            el('p', { className: 'diary-pre', textContent: entry.summary })
+          )
+        : null,
+      entry.personalDiary
+        ? el('div', {},
+            el('strong', { textContent: 'Meri Personal Diary' }),
+            el('p', { className: 'diary-pre', textContent: entry.personalDiary })
+          )
+        : null,
+      el('div', { className: 'btn-row' }, openBtn, delBtn)
+    );
+
+    return el('details', { className: 'diary-item', open: idx === 0 }, summaryEl, bodyEl);
   });
 
   listEl.replaceChildren(...nodes);
@@ -893,6 +1036,7 @@ function renderSettingsForm() {
   document.getElementById('set-pushup-target').value = state.settings.pushupTarget;
   document.getElementById('set-pullup-target').value = state.settings.pullupTarget;
   document.getElementById('set-situp-target').value = state.settings.situpTarget;
+  document.getElementById('set-squat-target').value = state.settings.squatTarget;
   document.getElementById('set-script-url').value = state.settings.scriptUrl || PLACEHOLDER_SCRIPT_URL;
   renderAccountSecuritySettings();
 }
@@ -1120,11 +1264,14 @@ function renderAll(forceCharts = false) {
   updateLiveTimersAndStats(forceCharts);
   updateSyncStatusUI();
   renderSessionsList('recent-sessions-list', null, 12);
+  renderSessionsList('cds-sessions-list', 'cds', 10);
   renderSessionsList('bca-sessions-list', 'bca', 10);
   renderRunsList();
   renderReps();
+  renderGtoChecklist();
   renderSsbNotes();
   renderBcaSubjects();
+  renderDaySummaryCard();
   renderJournalHistory();
 }
 
@@ -1232,17 +1379,9 @@ async function performTwoWayBackgroundSync(
   }
 }
 
-// Date ke hisaab se Journal summary aur SSB notes combine karke sync queue me daalta hai
+// Date ke hisaab se Journal summary, personal diary aur SSB notes combine karke sync queue me daalta hai
 function queueJournalAndSsbSync(dateKey) {
   const j = state.journalByDate[dateKey];
-  const summaryParts = j
-    ? [
-        j.topics ? `Topics: ${j.topics}` : '',
-        j.codingProgress ? `Coding: ${j.codingProgress}` : '',
-        j.summary || '',
-        j.tomorrowGoal ? `Next Goal: ${j.tomorrowGoal}` : '',
-      ].filter(Boolean)
-    : [];
   const ssbForDate = state.ssbNotes
     .filter((n) => n.date === dateKey)
     .map((n) => `[${n.tag}] ${n.text}`)
@@ -1252,7 +1391,9 @@ function queueJournalAndSsbSync(dateKey) {
     buildJournalLogPayload(
       {
         date: dateKey,
-        summary: summaryParts.join(' | '),
+        josh: j?.josh || DEFAULT_JOSH_LEVEL,
+        summary: j?.summary || '',
+        personalDiary: j?.personalDiary || '',
         ssbNotes: ssbForDate,
       },
       state
@@ -1331,6 +1472,7 @@ function setupEventListeners() {
     renderAll(true);
   };
   document.getElementById('recent-sessions-list').addEventListener('click', handleSessionDeleteClick);
+  document.getElementById('cds-sessions-list').addEventListener('click', handleSessionDeleteClick);
   document.getElementById('bca-sessions-list').addEventListener('click', handleSessionDeleteClick);
 
   document.getElementById('recent-runs-list').addEventListener('click', async (e) => {
@@ -1777,15 +1919,46 @@ function setupEventListeners() {
     });
   });
 
-  // Running Stopwatch Controls
+  // Army PT: Running Stopwatch, Grade Preview & Manual Finished-Run Logger
   const distPicker = document.querySelector('.distance-picker');
   const customDistWrap = document.getElementById('custom-dist-wrap');
   const distInput = document.getElementById('run-distance-input');
   const targetLabel = document.getElementById('run-target-label');
+  const manualRunForm = document.getElementById('manual-run-form');
+  const manualRunDist = document.getElementById('manual-run-dist');
+  const manualRunTime = document.getElementById('manual-run-time');
+  const manualRunGradeBadge = document.getElementById('manual-run-grade-badge');
 
   const getSelectedDistance = () => {
     const val = Number(distInput.value);
     return Number.isFinite(val) && val > 0 ? Math.min(200, Math.max(0.1, Number(val.toFixed(2)))) : 1.6;
+  };
+  selectedRunDistKm = getSelectedDistance();
+
+  const updateManualRunPreview = () => {
+    const km = Number(manualRunDist.value) || 1.6;
+    const ms = parseRunDurationInput(manualRunTime.value);
+    if (!ms) {
+      applyGradePill(manualRunGradeBadge, { grade: 'INVALID TIME', code: 'muted' });
+      return;
+    }
+    applyGradePill(manualRunGradeBadge, computeArmyRunGrade(km, ms));
+  };
+  updateManualRunPreview();
+
+  const syncSelectedDistanceUI = (km) => {
+    selectedRunDistKm = km;
+    targetLabel.textContent = `Target: ${km} KM`;
+    const isRunActive = timer.isSameTarget('physical', 'Running');
+    if (isRunActive) {
+      timer.updateMeta({ distanceKm: km });
+    }
+    updateLiveRunGradeUI(isRunActive, isRunActive ? timer.getSnapshot().elapsedMs : 0, km);
+    const matchingOpt = [...manualRunDist.options].find((o) => Math.abs(Number(o.value) - km) < 0.02);
+    if (matchingOpt) {
+      manualRunDist.value = matchingOpt.value;
+      updateManualRunPreview();
+    }
   };
 
   distPicker.addEventListener('click', (e) => {
@@ -1801,27 +1974,21 @@ function setupEventListeners() {
       customDistWrap.hidden = true;
       distInput.value = dist;
     }
-    const km = getSelectedDistance();
-    targetLabel.textContent = `Target: ${km} KM`;
-    if (timer.isSameTarget('physical', 'Running')) {
-      timer.updateMeta({ distanceKm: km });
-    }
+    syncSelectedDistanceUI(getSelectedDistance());
   });
 
   distInput.addEventListener('input', () => {
-    const km = getSelectedDistance();
-    targetLabel.textContent = `Target: ${km} KM`;
-    if (timer.isSameTarget('physical', 'Running')) {
-      timer.updateMeta({ distanceKm: km });
-    }
+    syncSelectedDistanceUI(getSelectedDistance());
   });
 
   document.getElementById('run-start-btn').addEventListener('click', () => {
+    const km = getSelectedDistance();
+    selectedRunDistKm = km;
     handleStartTimerRequest({
       category: 'physical',
       subCategory: 'Running',
-      tag: `${getSelectedDistance()} KM`,
-      distanceKm: getSelectedDistance(),
+      tag: `${km} KM`,
+      distanceKm: km,
     });
   });
 
@@ -1834,16 +2001,79 @@ function setupEventListeners() {
     commitCurrentTimer('', getSelectedDistance());
   });
 
-  // Physical Reps Counter (debounced localStorage write)
+  manualRunDist.addEventListener('change', updateManualRunPreview);
+  manualRunTime.addEventListener('input', updateManualRunPreview);
+
+  manualRunForm.addEventListener('submit', (e) => {
+    e.preventDefault();
+    const distanceKm = Number(manualRunDist.value) || 1.6;
+    const rawTime = manualRunTime.value.trim();
+    const durationMs = parseRunDurationInput(rawTime);
+    if (!durationMs) {
+      showToast('Valid finish time MM:SS format me likhein (e.g., 05:25).');
+      manualRunTime.focus();
+      return;
+    }
+
+    const todayKey = getLocalDateKey();
+    const gradeInfo = computeArmyRunGrade(distanceKm, durationMs);
+    const runRecord = {
+      id: createId('run'),
+      date: todayKey,
+      distanceKm,
+      durationMs,
+      grade: gradeInfo.grade,
+      laps: [],
+      createdAt: Date.now(),
+    };
+    const sessionRecord = {
+      id: createId('sess'),
+      date: todayKey,
+      category: 'physical',
+      subCategory: 'Running',
+      tag: `${distanceKm} KM [${gradeInfo.grade}]`,
+      durationMs,
+      note: `Logged ground run (${rawTime})`,
+      createdAt: Date.now(),
+    };
+
+    state.runs.unshift(runRecord);
+    state.sessions.unshift(sessionRecord);
+    const res = saveState(state);
+    if (res.ok) {
+      state = res.state;
+      enqueueSyncItem(
+        buildFitnessLogPayload(
+          {
+            date: todayKey,
+            activity: 'Running',
+            value: `${distanceKm} km`,
+            grade: gradeInfo.grade,
+            runTime: formatDurationHMS(durationMs),
+            laps: [],
+          },
+          state
+        )
+      );
+      triggerAutoSync();
+      renderAll(true);
+      showToast(`Run logged: ${distanceKm} KM in ${rawTime} — ${gradeInfo.grade}`);
+    } else {
+      showToast('Storage error: Run save nahi ho saka.');
+    }
+  });
+
+  // Physical PPT Reps Counter (debounced localStorage write, includes Squats)
   document.querySelectorAll('.js-rep-btn').forEach((btn) => {
     btn.addEventListener('click', () => {
       const type = btn.getAttribute('data-type');
       const delta = Number(btn.getAttribute('data-delta'));
       const todayKey = getLocalDateKey();
-      const curr = state.repsByDate[todayKey] || { pushups: 0, pullups: 0, situps: 0 };
+      const curr = state.repsByDate[todayKey] || { pushups: 0, pullups: 0, situps: 0, squats: 0 };
       curr[type] = Math.max(0, (curr[type] || 0) + delta);
       state.repsByDate[todayKey] = curr;
       renderReps();
+      renderDaySummaryCard();
       saveStateDebounced(state, 250);
     });
   });
@@ -1851,15 +2081,17 @@ function setupEventListeners() {
   document.getElementById('save-reps-btn').addEventListener('click', () => {
     flushPendingStateSave();
     const todayKey = getLocalDateKey();
-    const reps = state.repsByDate[todayKey] || { pushups: 0, pullups: 0, situps: 0 };
+    const reps = state.repsByDate[todayKey] || { pushups: 0, pullups: 0, situps: 0, squats: 0 };
+    const gto = state.gtoByDate?.[todayKey] || {};
+    const gtoDone = [gto.ditchJump, gto.ropeClimb, gto.cooldown].filter(Boolean).length;
     const res = saveState(state);
     if (res.ok) state = res.state;
     enqueueSyncItem(
       buildFitnessLogPayload(
         {
           date: todayKey,
-          activity: 'Physical Reps',
-          value: `Pushups: ${reps.pushups}, Pull-ups: ${reps.pullups}, Situps: ${reps.situps}`,
+          activity: 'Physical Reps & GTO',
+          value: `Pull-ups: ${reps.pullups || 0}, Push-ups: ${reps.pushups || 0}, Sit-ups: ${reps.situps || 0}, Squats: ${reps.squats || 0} | GTO: ${gtoDone}/3`,
           runTime: '-',
           laps: [],
         },
@@ -1867,7 +2099,26 @@ function setupEventListeners() {
       )
     );
     triggerAutoSync();
-    showToast(`Reps saved (${reps.pushups} pushups, ${reps.pullups} pull-ups, ${reps.situps} situps)`);
+    renderAll(false);
+    showToast(`PT saved (${reps.pullups || 0} pull-ups, ${reps.pushups || 0} push-ups, ${reps.situps || 0} sit-ups, ${reps.squats || 0} squats)`);
+  });
+
+  // SSB GTO Obstacle Readiness Checkboxes (debounced save + live Day Summary update)
+  document.getElementById('gto-checklist-card').addEventListener('change', (e) => {
+    const input = e.target.closest('input[data-gto]');
+    if (!input) return;
+    const field = input.getAttribute('data-gto');
+    if (!field) return;
+    const todayKey = getLocalDateKey();
+    const curr = state.gtoByDate[todayKey] || { ditchJump: false, ropeClimb: false, cooldown: false };
+    curr[field] = Boolean(input.checked);
+    state.gtoByDate[todayKey] = curr;
+    renderGtoChecklist();
+    renderDaySummaryCard();
+    saveStateDebounced(state, 250);
+    if (curr.ditchJump && curr.ropeClimb && curr.cooldown) {
+      showToast('All 3 SSB GTO drills completed today!');
+    }
   });
 
   // SSB Notes Form
@@ -1913,7 +2164,7 @@ function setupEventListeners() {
     showToast(`Added subject: ${name}`);
   });
 
-  // Journal Date & Form
+  // Personal Diary, Auto-Summary & Date Selector
   const jDateInput = document.getElementById('journal-date-input');
   jDateInput.value = getLocalDateKey();
   loadJournalFormForDate(jDateInput.value);
@@ -1922,18 +2173,33 @@ function setupEventListeners() {
     if (jDateInput.value) loadJournalFormForDate(jDateInput.value);
   });
 
+  document.getElementById('autofill-summary-btn').addEventListener('click', () => {
+    const dateKey = jDateInput.value || getLocalDateKey();
+    const compiled = compileDaySummaryData(state, dateKey, timer.getSnapshot().elapsedByDate);
+    const summaryEl = document.getElementById('journal-summary');
+    summaryEl.value = compiled.summaryText;
+    document.getElementById('journal-save-status').textContent = 'Unsaved changes';
+    summaryEl.focus();
+    showToast('Aaj Ki Summary auto-fill ho gayi! Save Personal Diary dabayein.');
+  });
+
   document.getElementById('journal-form').addEventListener('input', () => {
     document.getElementById('journal-save-status').textContent = 'Unsaved changes';
+  });
+
+  document.getElementById('journal-form').addEventListener('change', (e) => {
+    if (e.target?.id === 'journal-josh-select') {
+      document.getElementById('journal-save-status').textContent = 'Unsaved changes';
+    }
   });
 
   document.getElementById('journal-form').addEventListener('submit', (e) => {
     e.preventDefault();
     const dateKey = jDateInput.value || getLocalDateKey();
     state.journalByDate[dateKey] = {
-      topics: document.getElementById('journal-topics').value.trim(),
-      codingProgress: document.getElementById('journal-coding').value.trim(),
+      josh: document.getElementById('journal-josh-select').value || DEFAULT_JOSH_LEVEL,
       summary: document.getElementById('journal-summary').value.trim(),
-      tomorrowGoal: document.getElementById('journal-tomorrow').value.trim(),
+      personalDiary: document.getElementById('journal-diary').value.trim(),
       updatedAt: Date.now(),
     };
     const res = saveState(state);
@@ -1941,7 +2207,7 @@ function setupEventListeners() {
     document.getElementById('journal-save-status').textContent = 'Saved ✓';
     renderJournalHistory();
     queueJournalAndSsbSync(dateKey);
-    showToast(`Diary saved for ${formatDateNice(dateKey)}`);
+    showToast(`Personal diary saved for ${formatDateNice(dateKey)}`);
   });
 
   // PDF Report Form
@@ -1982,9 +2248,10 @@ function setupEventListeners() {
     state.settings.physicalTargetMin = Math.round(Number(document.getElementById('set-phys-hrs').value || 0) * 60);
     state.settings.streakRule = document.getElementById('set-streak-rule').value;
     state.settings.streakMinMinutes = Math.max(5, Number(document.getElementById('set-streak-min').value || 30));
-    state.settings.pushupTarget = Math.max(1, Number(document.getElementById('set-pushup-target').value || 50));
-    state.settings.pullupTarget = Math.max(1, Number(document.getElementById('set-pullup-target').value || 15));
-    state.settings.situpTarget = Math.max(1, Number(document.getElementById('set-situp-target').value || 50));
+    state.settings.pushupTarget = Math.max(1, Number(document.getElementById('set-pushup-target').value || 40));
+    state.settings.pullupTarget = Math.max(1, Number(document.getElementById('set-pullup-target').value || 10));
+    state.settings.situpTarget = Math.max(1, Number(document.getElementById('set-situp-target').value || 40));
+    state.settings.squatTarget = Math.max(1, Number(document.getElementById('set-squat-target').value || 50));
 
     const res = saveState(state);
     if (res.ok) state = res.state;
